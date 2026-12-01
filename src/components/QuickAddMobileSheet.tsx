@@ -1,16 +1,16 @@
 import React from 'react';
+import { prepareAttachmentFile } from '../services/attachmentService';
 import { Attachment, Priority, RecurrenceRule, Task, TaskList } from '../types';
 import {
   addDaysIso,
   buildRecurrenceLabel,
   cyclePriority,
-  formatFileSize,
   formatTaskScheduleLine,
   getListColorClasses,
   getPriorityMeta,
-  inferAttachmentKind,
   TODAY_ISO,
 } from '../utils/taskHelpers';
+import { refreshRecurrencePreview } from '../utils/recurrenceEngine';
 import { Icon } from './Icon';
 import { RecurrenceEditor } from './RecurrenceEditor';
 
@@ -20,7 +20,7 @@ interface QuickAddMobileSheetProps {
   defaultListId: string | null;
   defaultDueDate: string | null;
   onClose: () => void;
-  onCreateTask: (task: Omit<Task, 'id' | 'createdAtLabel'>) => void;
+  onCreateTask: (task: Omit<Task, 'id' | 'createdAtLabel'>) => Promise<void>;
 }
 
 export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
@@ -42,6 +42,8 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
   );
   const [attachments, setAttachments] = React.useState<Attachment[]>([]);
   const [showDateEditor, setShowDateEditor] = React.useState(false);
+  const [submitting, setSubmitting] = React.useState(false);
+  const [attachmentError, setAttachmentError] = React.useState<string | null>(null);
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const titleInputRef = React.useRef<HTMLInputElement>(null);
@@ -57,6 +59,8 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
       setRecurrence(buildRecurrenceLabel('none'));
       setAttachments([]);
       setShowDateEditor(false);
+      setSubmitting(false);
+      setAttachmentError(null);
       setTimeout(() => titleInputRef.current?.focus(), 60);
     }
   }, [open, defaultListId, defaultDueDate]);
@@ -66,60 +70,85 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
   const currentList = lists.find((l) => l.id === listId) ?? null;
   const priorityMeta = getPriorityMeta(priority);
 
+  const updateDueDate = (nextDue: string | null) => {
+    setDueDate(nextDue);
+    setRecurrence((prev) =>
+      prev.type === 'none' ? prev : refreshRecurrencePreview(prev, nextDue)
+    );
+  };
+
   const cycleList = () => {
     const ids: Array<string | null> = [...lists.map((l) => l.id), null];
     const idx = ids.indexOf(listId);
     setListId(ids[(idx + 1) % ids.length]);
   };
 
-  const handleFiles = (fileList: FileList | null) => {
+  const handleFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    Array.from(fileList).forEach((file) => {
-      const kind = inferAttachmentKind(file.name);
-      const baseAtt: Attachment = {
-        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name,
-        sizeBytes: file.size,
-        sizeLabel: formatFileSize(file.size),
-        kind,
-        previewText: `File locale allegato: ${file.name} (${formatFileSize(file.size)})`,
-      };
-      if (kind === 'image') {
-        const reader = new FileReader();
-        reader.onload = () => {
-          setAttachments((prev) => [
-            ...prev,
-            { ...baseAtt, dataUrl: typeof reader.result === 'string' ? reader.result : undefined },
-          ]);
-        };
-        reader.readAsDataURL(file);
-      } else {
-        setAttachments((prev) => [...prev, baseAtt]);
+    setAttachmentError(null);
+    const preparedList: Attachment[] = [];
+    for (const file of Array.from(fileList)) {
+      try {
+        const prepared = await prepareAttachmentFile(file);
+        preparedList.push({
+          id: prepared.id,
+          name: prepared.originalName,
+          originalName: prepared.originalName,
+          storageName: prepared.storageName,
+          mimeType: prepared.mimeType,
+          sizeBytes: prepared.sizeBytes,
+          sizeLabel: prepared.sizeLabel,
+          kind: prepared.kind,
+          sha256: prepared.sha256,
+          pendingUpload: prepared,
+        });
+      } catch (err) {
+        setAttachmentError(
+          err instanceof Error
+            ? err.message
+            : `Impossibile allegare "${file.name}".`
+        );
       }
-    });
+    }
+    if (preparedList.length > 0) {
+      setAttachments((prev) => [...prev, ...preparedList]);
+    }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     const trimmed = title.trim();
     if (!trimmed) {
       titleInputRef.current?.focus();
       return;
     }
-    onCreateTask({
-      title: trimmed,
-      notes: notes.trim(),
-      completed: false,
-      dueDate,
-      dueTime: dueDate ? dueTime || undefined : undefined,
-      reminder: dueDate && dueTime ? 'Promemoria 15 min prima' : undefined,
-      listId,
-      priority,
-      recurrence,
-      subtasks: [],
-      attachments,
-    });
-    onClose();
+    setSubmitting(true);
+    setAttachmentError(null);
+    try {
+      await onCreateTask({
+        title: trimmed,
+        notes: notes.trim(),
+        completed: false,
+        dueDate,
+        dueTime: dueDate ? dueTime || undefined : undefined,
+        reminder: dueDate && dueTime ? 'Promemoria 15 min prima' : undefined,
+        listId,
+        priority,
+        recurrence,
+        subtasks: [],
+        attachments,
+      });
+      onClose();
+    } catch (err) {
+      setAttachmentError(
+        err instanceof Error
+          ? err.message
+          : 'Errore durante il salvataggio dell’attività o degli allegati.'
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -212,14 +241,14 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
               <div className="p-gutter-sm rounded-md bg-app-surface-container-low border border-app-outline-variant flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setDueDate(TODAY_ISO)}
+                  onClick={() => updateDueDate(TODAY_ISO)}
                   className="px-2.5 py-1 rounded text-label-md bg-app-surface-container-lowest border border-app-outline-variant text-app-on-surface"
                 >
                   Oggi
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDueDate(addDaysIso(TODAY_ISO, 1))}
+                  onClick={() => updateDueDate(addDaysIso(TODAY_ISO, 1))}
                   className="px-2.5 py-1 rounded text-label-md bg-app-surface-container-lowest border border-app-outline-variant text-app-on-surface"
                 >
                   Domani
@@ -227,7 +256,7 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
                 <input
                   type="date"
                   value={dueDate ?? ''}
-                  onChange={(e) => setDueDate(e.target.value || null)}
+                  onChange={(e) => updateDueDate(e.target.value || null)}
                   className="px-2 py-1 rounded border border-app-outline-variant bg-app-surface-container-lowest text-label-md text-app-on-surface"
                 />
                 <input
@@ -241,7 +270,12 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
           </div>
 
           {/* Recurrence Selector */}
-          <RecurrenceEditor value={recurrence} onChange={setRecurrence} variant="mobile" />
+          <RecurrenceEditor
+            value={recurrence}
+            onChange={setRecurrence}
+            variant="mobile"
+            referenceDate={dueDate}
+          />
 
           {/* Attachments Strip */}
           <div className="flex flex-col gap-gutter-sm">
@@ -263,11 +297,21 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
                 multiple
                 className="hidden"
                 onChange={(e) => {
-                  handleFiles(e.target.files);
+                  void handleFiles(e.target.files);
                   e.target.value = '';
                 }}
               />
             </div>
+
+            {attachmentError && (
+              <p
+                role="alert"
+                className="px-gutter-md py-gutter-xs rounded border border-app-error/40 bg-app-error-container/20 font-body text-label-md text-app-error"
+              >
+                {attachmentError}
+              </p>
+            )}
+
             {attachments.length > 0 && (
               <div className="flex flex-wrap gap-gutter-xs">
                 {attachments.map((att) => (
@@ -283,6 +327,7 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
                     <button
                       type="button"
                       aria-label={`Rimuovi ${att.name}`}
+                      disabled={submitting}
                       onClick={() =>
                         setAttachments((prev) => prev.filter((a) => a.id !== att.id))
                       }
@@ -299,9 +344,11 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
           {/* Primary Submit */}
           <button
             type="submit"
-            className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded bg-app-primary text-app-on-primary font-label text-label-lg"
+            disabled={submitting}
+            className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded bg-app-primary text-app-on-primary font-label text-label-lg disabled:opacity-60"
           >
-            <span>Salva attività</span>
+            {submitting && <Icon name="sync" size={16} className="animate-spin" />}
+            <span>{submitting ? 'Salvataggio...' : 'Salva attività'}</span>
           </button>
         </form>
       </section>

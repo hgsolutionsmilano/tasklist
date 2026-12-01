@@ -1,12 +1,11 @@
 import React from 'react';
+import { prepareAttachmentFile } from '../services/attachmentService';
 import { Attachment, Task, TaskList } from '../types';
 import {
   cyclePriority,
-  formatFileSize,
   formatTaskScheduleLine,
   getListColorClasses,
   getPriorityMeta,
-  inferAttachmentKind,
 } from '../utils/taskHelpers';
 import { AttachmentCard } from './AttachmentCard';
 import { Icon } from './Icon';
@@ -20,9 +19,11 @@ interface MobileTaskDetailProps {
   onUpdateTask: (taskId: string, patch: Partial<Task>) => void;
   onToggleComplete: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
+  onDeleteSeries?: (task: Task) => void;
   onPreviewAttachment: (att: Attachment) => void;
-  onAddAttachment: (task: Task, att: Attachment) => void;
-  onRemoveAttachment: (task: Task, attId: string) => void;
+  onAddAttachment: (task: Task, att: Attachment) => Promise<void>;
+  onRemoveAttachment: (task: Task, attId: string) => Promise<void>;
+  busyAttachmentId?: string | null;
 }
 
 export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
@@ -33,20 +34,25 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
   onUpdateTask,
   onToggleComplete,
   onDeleteTask,
+  onDeleteSeries,
   onPreviewAttachment,
   onAddAttachment,
   onRemoveAttachment,
+  busyAttachmentId = null,
 }) => {
   const [editingRecurrence, setEditingRecurrence] = React.useState(false);
   const [addingSubtask, setAddingSubtask] = React.useState(false);
   const [subtaskDraft, setSubtaskDraft] = React.useState('');
   const [showMoreMenu, setShowMoreMenu] = React.useState(false);
   const [notesDraft, setNotesDraft] = React.useState(task.notes);
+  const [uploadingAttachment, setUploadingAttachment] = React.useState(false);
+  const [attachmentError, setAttachmentError] = React.useState<string | null>(null);
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   React.useEffect(() => {
     setNotesDraft(task.notes);
+    setAttachmentError(null);
   }, [task.id, task.notes]);
 
   const currentList = lists.find((l) => l.id === task.listId) ?? null;
@@ -54,31 +60,36 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
   const priorityMeta = getPriorityMeta(task.priority);
   const completedSubtasks = task.subtasks.filter((s) => s.completed).length;
 
-  const handleFiles = (fileList: FileList | null) => {
+  const handleFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    Array.from(fileList).forEach((file) => {
-      const kind = inferAttachmentKind(file.name);
-      const baseAtt: Attachment = {
-        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name,
-        sizeBytes: file.size,
-        sizeLabel: formatFileSize(file.size),
-        kind,
-        previewText: `File locale allegato: ${file.name} (${formatFileSize(file.size)})`,
-      };
-      if (kind === 'image') {
-        const reader = new FileReader();
-        reader.onload = () => {
-          onAddAttachment(task, {
-            ...baseAtt,
-            dataUrl: typeof reader.result === 'string' ? reader.result : undefined,
-          });
+    setAttachmentError(null);
+    setUploadingAttachment(true);
+    try {
+      for (const file of Array.from(fileList)) {
+        const prepared = await prepareAttachmentFile(file);
+        const att: Attachment = {
+          id: prepared.id,
+          name: prepared.originalName,
+          originalName: prepared.originalName,
+          storageName: prepared.storageName,
+          mimeType: prepared.mimeType,
+          sizeBytes: prepared.sizeBytes,
+          sizeLabel: prepared.sizeLabel,
+          kind: prepared.kind,
+          sha256: prepared.sha256,
+          pendingUpload: prepared,
         };
-        reader.readAsDataURL(file);
-      } else {
-        onAddAttachment(task, baseAtt);
+        await onAddAttachment(task, att);
       }
-    });
+    } catch (err) {
+      setAttachmentError(
+        err instanceof Error
+          ? err.message
+          : 'Errore durante il caricamento dell’allegato.'
+      );
+    } finally {
+      setUploadingAttachment(false);
+    }
   };
 
   const handleAddSubtask = (e: React.FormEvent) => {
@@ -128,7 +139,7 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
           </button>
 
           {showMoreMenu && (
-            <div className="absolute right-0 top-full mt-1 z-30 w-48 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
+            <div className="absolute right-0 top-full mt-1 z-30 w-56 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
               <button
                 type="button"
                 onClick={() => {
@@ -140,6 +151,21 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
                 <Icon name="flag" size={16} className={priorityMeta.textClass} />
                 <span>Cambia priorità ({priorityMeta.shortLabel})</span>
               </button>
+              {(task.recurrence.type !== 'none' || Boolean(task.recurrenceSeriesId)) &&
+                onDeleteSeries && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoreMenu(false);
+                      onDeleteSeries(task);
+                      onBack();
+                    }}
+                    className="px-3 py-2.5 text-left text-body-md text-app-error hover:bg-app-surface-container flex items-center gap-2"
+                  >
+                    <Icon name="delete_sweep" size={16} />
+                    <span>Elimina serie ricorrente</span>
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={() => {
@@ -260,6 +286,7 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
                 onUpdateTask(task.id, { recurrence: nextRule })
               }
               variant="mobile"
+              referenceDate={task.dueDate}
             />
           )}
         </section>
@@ -342,11 +369,16 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
             </h2>
             <button
               type="button"
+              disabled={uploadingAttachment}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-gutter-xs font-label text-label-lg text-app-primary"
+              className="inline-flex items-center gap-gutter-xs font-label text-label-lg text-app-primary disabled:opacity-50"
             >
-              <Icon name="upload_file" size={18} />
-              Allega file
+              <Icon
+                name={uploadingAttachment ? 'sync' : 'upload_file'}
+                size={18}
+                className={uploadingAttachment ? 'animate-spin' : undefined}
+              />
+              {uploadingAttachment ? 'Caricamento...' : 'Allega file'}
             </button>
             <input
               ref={fileInputRef}
@@ -354,19 +386,31 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
               multiple
               className="hidden"
               onChange={(e) => {
-                handleFiles(e.target.files);
+                void handleFiles(e.target.files);
                 e.target.value = '';
               }}
             />
           </div>
+
+          {attachmentError && (
+            <p
+              role="alert"
+              className="px-gutter-md py-gutter-xs rounded border border-app-error/40 bg-app-error-container/20 font-body text-label-md text-app-error"
+            >
+              {attachmentError}
+            </p>
+          )}
 
           <div className="flex flex-col gap-gutter-sm">
             {task.attachments.map((att) => (
               <AttachmentCard
                 key={att.id}
                 attachment={att}
+                busy={busyAttachmentId === att.id}
                 onPreview={onPreviewAttachment}
-                onRemove={(attId) => onRemoveAttachment(task, attId)}
+                onRemove={(attId) => {
+                  void onRemoveAttachment(task, attId);
+                }}
               />
             ))}
           </div>

@@ -1,54 +1,57 @@
-import { AttachmentKind, ListColorToken, Priority, RecurrenceRule, RecurrenceType, Task } from '../types';
+import {
+  AttachmentKind,
+  ListColorToken,
+  Priority,
+  RecurrenceRule,
+  RecurrenceType,
+  Task,
+} from '../types';
+import {
+  addUtcDaysIso,
+  APP_TODAY_ISO,
+  buildRecurrenceRule,
+  detectNaturalRecurrenceInText,
+  formatIsoDateParts,
+  formatUtcDayHeader,
+  formatUtcShortDate,
+  isValidIsoDateString,
+  parseIsoDateParts,
+  RECURRENCE_WEEKDAY_NAMES_LOWER,
+  RECURRENCE_WEEKDAY_NAMES_SHORT,
+} from './recurrenceEngine';
 
-export const TODAY_ISO = '2026-12-01'; // Mar 1 Dic 2026
-
-const ITALIAN_DAYS_SHORT = ['Dom', 'Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab'];
-const ITALIAN_MONTHS_SHORT = [
-  'Gen', 'Feb', 'Mar', 'Apr', 'Mag', 'Giu',
-  'Lug', 'Ago', 'Set', 'Ott', 'Nov', 'Dic',
-];
+export const TODAY_ISO = APP_TODAY_ISO;
 
 export const WEEKDAY_LETTERS = ['L', 'M', 'M', 'G', 'V', 'S', 'D'];
-export const WEEKDAY_NAMES_LOWER = [
-  'lunedì',
-  'martedì',
-  'mercoledì',
-  'giovedì',
-  'venerdì',
-  'sabato',
-  'domenica',
-];
-export const WEEKDAY_NAMES_SHORT = ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'];
+export const WEEKDAY_NAMES_LOWER = RECURRENCE_WEEKDAY_NAMES_LOWER;
+export const WEEKDAY_NAMES_SHORT = RECURRENCE_WEEKDAY_NAMES_SHORT;
 
 export function parseIsoDate(iso: string): Date {
-  const [y, m, d] = iso.split('-').map(Number);
-  return new Date(y, m - 1, d, 12, 0, 0);
+  const { year, month, day } = parseIsoDateParts(iso);
+  return new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
 }
 
 export function toIsoDate(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return formatIsoDateParts(
+    date.getUTCFullYear(),
+    date.getUTCMonth() + 1,
+    date.getUTCDate()
+  );
 }
 
 export function addDaysIso(iso: string, days: number): string {
-  const d = parseIsoDate(iso);
-  d.setDate(d.getDate() + days);
-  return toIsoDate(d);
+  if (!isValidIsoDateString(iso)) return TODAY_ISO;
+  return addUtcDaysIso(iso, days);
 }
 
 export function formatShortDate(iso: string): string {
-  const d = parseIsoDate(iso);
-  return `${d.getDate()} ${ITALIAN_MONTHS_SHORT[d.getMonth()]}`;
+  if (!isValidIsoDateString(iso)) return iso;
+  return formatUtcShortDate(iso);
 }
 
 export function formatDayHeader(iso: string): string {
-  const d = parseIsoDate(iso);
-  const weekday = ITALIAN_DAYS_SHORT[d.getDay()];
-  const day = d.getDate();
-  const month = ITALIAN_MONTHS_SHORT[d.getMonth()];
-  return `${weekday} ${day} ${month}`;
+  if (!isValidIsoDateString(iso)) return iso;
+  return formatUtcDayHeader(iso);
 }
 
 export function formatTaskScheduleLine(dueDate: string | null, dueTime?: string): string {
@@ -76,135 +79,26 @@ export function buildRecurrenceLabel(
   type: RecurrenceType,
   weekdays: number[] = [],
   dayOfMonth = 1,
-  intervalDays = 1
+  intervalDays = 1,
+  referenceDate: string | null = TODAY_ISO
 ): RecurrenceRule {
-  if (type === 'none') {
-    return { type: 'none', label: 'Mai' };
-  }
-  if (type === 'daily') {
-    const nextIso = addDaysIso(TODAY_ISO, 1);
-    return {
-      type: 'daily',
-      label: 'Ogni giorno',
-      nextOccurrence: `Domani (${formatDayHeader(nextIso)})`,
-      endCondition: 'Nessuna scadenza',
-    };
-  }
-  if (type === 'weekly') {
-    const sorted = [...new Set(weekdays)].sort((a, b) => a - b);
-    if (sorted.length === 0) {
-      return {
-        type: 'weekly',
-        weekdays: [1],
-        label: 'Ogni settimana',
-        nextOccurrence: formatDayHeader(addDaysIso(TODAY_ISO, 7)),
-        endCondition: 'Nessuna scadenza',
-      };
-    }
-    if (sorted.length === 1) {
-      const idx = sorted[0];
-      return {
-        type: 'weekly',
-        weekdays: sorted,
-        label: `Ogni ${WEEKDAY_NAMES_LOWER[idx]}`,
-        nextOccurrence: computeNextWeekdayLabel(idx),
-        endCondition: 'Nessuna scadenza',
-      };
-    }
-    if (sorted.length === 2) {
-      return {
-        type: 'weekly',
-        weekdays: sorted,
-        label: `Ogni ${WEEKDAY_NAMES_LOWER[sorted[0]]} e ${WEEKDAY_NAMES_LOWER[sorted[1]]}`,
-        nextOccurrence: computeNextMultiWeekdayLabel(sorted),
-        endCondition: 'Nessuna scadenza',
-      };
-    }
-    return {
-      type: 'weekly',
-      weekdays: sorted,
-      label: sorted.map((i) => WEEKDAY_NAMES_SHORT[i]).join(', '),
-      nextOccurrence: computeNextMultiWeekdayLabel(sorted),
-      endCondition: 'Nessuna scadenza',
-    };
-  }
-  if (type === 'monthly') {
-    const domLabel = dayOfMonth === 1 ? 'Ogni 1° del mese' : `Ogni ${dayOfMonth} del mese`;
-    const nextMonthDay = `1 Gen`;
-    return {
-      type: 'monthly',
-      dayOfMonth,
-      label: domLabel,
-      nextOccurrence: dayOfMonth === 1 ? `Ven ${nextMonthDay}` : `${dayOfMonth} Gen`,
-      endCondition: 'Nessuna scadenza',
-    };
-  }
-  const days = Math.max(2, intervalDays);
-  return {
-    type: 'custom',
-    intervalDays: days,
-    label: `Ogni ${days} giorni`,
-    nextOccurrence: formatDayHeader(addDaysIso(TODAY_ISO, days)),
-    endCondition: 'Nessuna scadenza',
-  };
+  return buildRecurrenceRule(type, {
+    weekdays,
+    dayOfMonth,
+    intervalDays,
+    interval: type === 'custom' ? Math.max(2, intervalDays) : 1,
+    referenceDate,
+  });
 }
 
-function getMondayIndex(date: Date): number {
-  const jsDay = date.getDay(); // 0=Sun..6=Sat
-  return jsDay === 0 ? 6 : jsDay - 1;
-}
-
-function computeNextWeekdayLabel(targetMonIdx: number): string {
-  const todayIdx = getMondayIndex(parseIsoDate(TODAY_ISO));
-  let diff = (targetMonIdx - todayIdx + 7) % 7;
-  if (diff === 0) diff = 7;
-  return formatDayHeader(addDaysIso(TODAY_ISO, diff));
-}
-
-function computeNextMultiWeekdayLabel(sortedIndices: number[]): string {
-  const todayIdx = getMondayIndex(parseIsoDate(TODAY_ISO));
-  let bestDiff = 7;
-  for (const idx of sortedIndices) {
-    let diff = (idx - todayIdx + 7) % 7;
-    if (diff === 0) diff = 7;
-    if (diff < bestDiff) bestDiff = diff;
-  }
-  return formatDayHeader(addDaysIso(TODAY_ISO, bestDiff));
-}
-
-export function detectNaturalRecurrence(text: string): {
+export function detectNaturalRecurrence(
+  text: string,
+  referenceDate: string | null = TODAY_ISO
+): {
   cleanedTitle: string;
   recurrence: RecurrenceRule | null;
 } {
-  const lower = text.toLowerCase();
-  if (lower.includes('ogni giorno')) {
-    return {
-      cleanedTitle: text.replace(/ogni giorno/gi, '').trim().replace(/\s{2,}/g, ' '),
-      recurrence: buildRecurrenceLabel('daily'),
-    };
-  }
-  if (lower.includes('ogni mese')) {
-    return {
-      cleanedTitle: text.replace(/ogni mese/gi, '').trim().replace(/\s{2,}/g, ' '),
-      recurrence: buildRecurrenceLabel('monthly', [], 1),
-    };
-  }
-  if (lower.includes('ogni settimana')) {
-    return {
-      cleanedTitle: text.replace(/ogni settimana/gi, '').trim().replace(/\s{2,}/g, ' '),
-      recurrence: buildRecurrenceLabel('weekly', [1]),
-    };
-  }
-  for (let i = 0; i < WEEKDAY_NAMES_LOWER.length; i++) {
-    const pattern = new RegExp(`ogni\\s+${WEEKDAY_NAMES_LOWER[i]}`, 'i');
-    if (pattern.test(text)) {
-      return {
-        cleanedTitle: text.replace(pattern, '').trim().replace(/\s{2,}/g, ' '),
-        recurrence: buildRecurrenceLabel('weekly', [i]),
-      };
-    }
-  }
-  return { cleanedTitle: text.trim(), recurrence: null };
+  return detectNaturalRecurrenceInText(text, referenceDate);
 }
 
 export function inferAttachmentKind(filename: string): AttachmentKind {

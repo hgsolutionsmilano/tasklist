@@ -59,12 +59,13 @@ service cloud.firestore {
 
     function isValidUserPreferences(data, uid) {
       return data.keys().hasAll(['uid', 'theme', 'defaultReminder', 'defaultSort', 'seeded', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'theme', 'defaultReminder', 'defaultSort', 'seeded', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'theme', 'defaultReminder', 'defaultSort', 'seeded', 'collapsedCompletedViews', 'updatedAt'])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.theme is string && data.theme in ['light', 'dark']
         && data.defaultReminder is string && data.defaultReminder.size() <= 80
         && data.defaultSort is string && data.defaultSort in ['manual', 'time', 'priority', 'title']
         && data.seeded is bool
+        && (!('collapsedCompletedViews' in data) || (data.collapsedCompletedViews is map && data.collapsedCompletedViews.size() <= 50))
         && data.updatedAt is timestamp;
     }
 
@@ -82,12 +83,16 @@ service cloud.firestore {
     function isValidRecurrence(rec) {
       return rec is map
         && rec.keys().hasAll(['type', 'weekdays', 'dayOfMonth', 'intervalDays', 'label', 'nextOccurrence', 'endCondition'])
-        && rec.keys().hasOnly(['type', 'weekdays', 'dayOfMonth', 'intervalDays', 'label', 'nextOccurrence', 'endCondition'])
-        && rec.type is string && rec.type in ['none', 'daily', 'weekly', 'monthly', 'custom']
+        && rec.keys().hasOnly(['type', 'weekdays', 'dayOfMonth', 'intervalDays', 'label', 'nextOccurrence', 'endCondition', 'interval', 'unit', 'monthOfYear', 'endDate'])
+        && rec.type is string && rec.type in ['none', 'daily', 'weekly', 'monthly', 'yearly', 'custom']
         && rec.weekdays is list && rec.weekdays.size() <= 7
         && (rec.weekdays.size() == 0 || (rec.weekdays[0] is int && rec.weekdays[0] >= 0 && rec.weekdays[0] <= 6))
         && (rec.dayOfMonth == null || (rec.dayOfMonth is int && rec.dayOfMonth >= 1 && rec.dayOfMonth <= 31))
-        && (rec.intervalDays == null || (rec.intervalDays is int && rec.intervalDays >= 1 && rec.intervalDays <= 365))
+        && (rec.intervalDays == null || (rec.intervalDays is int && rec.intervalDays >= 1 && rec.intervalDays <= 3650))
+        && (!('interval' in rec) || rec.interval == null || (rec.interval is int && rec.interval >= 1 && rec.interval <= 3650))
+        && (!('unit' in rec) || rec.unit == null || (rec.unit is string && rec.unit in ['days', 'weeks', 'months', 'years']))
+        && (!('monthOfYear' in rec) || rec.monthOfYear == null || (rec.monthOfYear is int && rec.monthOfYear >= 1 && rec.monthOfYear <= 12))
+        && (!('endDate' in rec) || isValidIsoDate(rec.endDate))
         && rec.label is string && rec.label.size() >= 1 && rec.label.size() <= 80
         && isOptionalString(rec.nextOccurrence, 60)
         && isOptionalString(rec.endCondition, 60);
@@ -111,7 +116,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'title', 'notes', 'completed', 'completedAt', 'dueDate', 'dueTime',
           'reminder', 'listId', 'priority', 'recurrence', 'subtasks',
-          'attachmentCount', 'createdAtLabel', 'createdAt', 'updatedAt'
+          'attachmentCount', 'createdAtLabel', 'createdAt', 'updatedAt',
+          'recurrenceSeriesId', 'occurrenceIndex', 'previousOccurrenceId', 'nextOccurrenceId'
         ])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
@@ -128,11 +134,15 @@ service cloud.firestore {
         && (data.subtasks.size() == 0 || isValidSubtaskItem(data.subtasks[0]))
         && data.attachmentCount is int && data.attachmentCount >= 0 && data.attachmentCount <= 100
         && data.createdAtLabel is string && data.createdAtLabel.size() >= 1 && data.createdAtLabel.size() <= 32
+        && (!('recurrenceSeriesId' in data) || data.recurrenceSeriesId == null || isValidId(data.recurrenceSeriesId))
+        && (!('occurrenceIndex' in data) || (data.occurrenceIndex is int && data.occurrenceIndex >= 0 && data.occurrenceIndex <= 1000000))
+        && (!('previousOccurrenceId' in data) || data.previousOccurrenceId == null || isValidId(data.previousOccurrenceId))
+        && (!('nextOccurrenceId' in data) || data.nextOccurrenceId == null || isValidId(data.nextOccurrenceId))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    function isValidAttachment(data, uid, taskId) {
+    function isValidLegacyAttachment(data, uid, taskId) {
       return data.keys().hasAll([
           'uid', 'taskId', 'name', 'sizeBytes', 'sizeLabel', 'kind',
           'previewText', 'inlinePreviewDataUrl', 'createdAt'
@@ -150,6 +160,80 @@ service cloud.firestore {
         && isOptionalString(data.previewText, 2000)
         && isOptionalString(data.inlinePreviewDataUrl, 250000)
         && data.createdAt is timestamp;
+    }
+
+    function isValidAttachmentV2(data, uid, taskId, attachmentId) {
+      return data.keys().hasAll([
+          'uid', 'taskId', 'name', 'originalName', 'storageName', 'mimeType',
+          'sizeBytes', 'sizeLabel', 'kind', 'storagePath', 'sha256',
+          'previewText', 'inlinePreviewDataUrl', 'createdAt', 'uploadedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'taskId', 'name', 'originalName', 'storageName', 'mimeType',
+          'sizeBytes', 'sizeLabel', 'kind', 'storagePath', 'sha256',
+          'previewText', 'inlinePreviewDataUrl', 'createdAt', 'uploadedAt',
+          'sharedStorageRef', 'sourceTaskId', 'sourceAttachmentId'
+        ])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.taskId is string && data.taskId == taskId && isValidId(data.taskId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 180
+        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 180
+        && isOptionalString(data.storageName, 180)
+        && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 128
+        && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 26214400
+        && data.sizeLabel is string && data.sizeLabel.size() >= 1 && data.sizeLabel.size() <= 32
+        && data.kind is string && data.kind in ['pdf', 'sheet', 'image', 'doc']
+        && (!('sharedStorageRef' in data) || data.sharedStorageRef is bool)
+        && (!('sourceTaskId' in data) || data.sourceTaskId == null || isValidId(data.sourceTaskId))
+        && (!('sourceAttachmentId' in data) || data.sourceAttachmentId == null || isValidId(data.sourceAttachmentId))
+        && (
+          data.storagePath == null
+          || (
+            data.storagePath is string
+            && data.storagePath.size() <= 512
+            && data.storagePath.matches('^users/[a-zA-Z0-9_\\-]+/tasks/[a-zA-Z0-9_\\-]+/attachments/[a-zA-Z0-9_\\-]+/[a-zA-Z0-9._\\-]+$')
+            && data.storagePath.split('/')[1] == uid
+            && (
+              (
+                data.storagePath.split('/')[3] == taskId
+                && data.storagePath.split('/')[5] == attachmentId
+              )
+              || (
+                ('sharedStorageRef' in data)
+                && data.sharedStorageRef == true
+                && ('sourceTaskId' in data)
+                && data.sourceTaskId is string
+                && ('sourceAttachmentId' in data)
+                && data.sourceAttachmentId is string
+                && data.storagePath.split('/')[3] == data.sourceTaskId
+                && data.storagePath.split('/')[5] == data.sourceAttachmentId
+              )
+            )
+            && data.sizeBytes > 0
+            && data.storageName is string
+            && data.storageName.size() >= 1
+            && data.sha256 is string
+            && data.sha256.matches('^[a-f0-9]{64}$')
+          )
+        )
+        && (data.sha256 == null || (data.sha256 is string && data.sha256.size() == 64 && data.sha256.matches('^[a-f0-9]{64}$')))
+        && isOptionalString(data.previewText, 2000)
+        && isOptionalString(data.inlinePreviewDataUrl, 250000)
+        && data.createdAt is timestamp
+        && data.uploadedAt is timestamp;
+    }
+
+    function isValidAttachment(data, uid, taskId, attachmentId) {
+      return isValidAttachmentV2(data, uid, taskId, attachmentId) || isValidLegacyAttachment(data, uid, taskId);
+    }
+
+    function isValidRecurrenceSeries(data, uid) {
+      return data.keys().hasAll(['uid', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'active', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     // -------------------------------------------------------------------------
@@ -185,7 +269,7 @@ service cloud.firestore {
           && isValidUserPreferences(incoming(), uid)
           && incoming().uid == existing().uid
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'defaultReminder', 'defaultSort', 'seeded', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'defaultReminder', 'defaultSort', 'seeded', 'collapsedCompletedViews', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -208,6 +292,25 @@ service cloud.firestore {
         allow delete: if isVerifiedOwner(uid) && isValidId(listId);
       }
 
+      match /recurrenceSeries/{seriesId} {
+        allow get: if isVerifiedOwner(uid) && isValidId(seriesId);
+        allow list: if false;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(seriesId)
+          && isValidRecurrenceSeries(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(uid));
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(seriesId)
+          && isValidRecurrenceSeries(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt']);
+        allow delete: if false;
+      }
+
       match /tasks/{taskId} {
         allow get: if isVerifiedOwner(uid) && isValidId(taskId);
         allow list: if isVerifiedOwner(uid) && existing().uid == request.auth.uid;
@@ -227,12 +330,20 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (incoming().listId == null || existsAfter(/databases/$(database)/documents/users/$(uid)/lists/$(incoming().listId)))
           && (
-            // Action 1: Toggle completion
-            incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'completedAt', 'updatedAt'])
+            // Action 1: Toggle completion (with write-once idempotency lock on nextOccurrenceId)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'completedAt', 'nextOccurrenceId', 'recurrenceSeriesId', 'updatedAt'])
+              && (
+                !('nextOccurrenceId' in incoming())
+                || !('nextOccurrenceId' in existing())
+                || existing().nextOccurrenceId == null
+                || incoming().nextOccurrenceId == existing().nextOccurrenceId
+              )
+            )
             // Action 2: Reschedule / Edit details / Subtasks / Recurrence
             || incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'notes', 'dueDate', 'dueTime', 'reminder', 'listId',
-              'priority', 'recurrence', 'subtasks', 'updatedAt'
+              'priority', 'recurrence', 'recurrenceSeriesId', 'subtasks', 'updatedAt'
             ])
             // Action 3: Atomic attachment counter sync
             || incoming().diff(existing()).affectedKeys().hasOnly(['attachmentCount', 'updatedAt'])
@@ -245,8 +356,9 @@ service cloud.firestore {
           allow create: if isVerifiedOwner(uid)
             && isValidId(taskId)
             && isValidId(attachmentId)
-            && isValidAttachment(incoming(), uid, taskId)
+            && isValidAttachment(incoming(), uid, taskId, attachmentId)
             && incoming().createdAt == request.time
+            && (!('uploadedAt' in incoming()) || incoming().uploadedAt == request.time)
             && existsAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId))
             && getAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId)).data.uid == uid
             && getAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId)).data.attachmentCount >= 1;

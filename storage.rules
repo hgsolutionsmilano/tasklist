@@ -1,0 +1,49 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Deny all paths by default
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // Strictly private per-user task attachment storage
+    match /users/{uid}/tasks/{taskId}/attachments/{attachmentId}/{storageName} {
+      allow read: if request.auth != null
+        && request.auth.uid == uid
+        && request.auth.token.email_verified == true
+        && uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && taskId.matches('^[a-zA-Z0-9_\\-]+$')
+        && attachmentId.matches('^[a-zA-Z0-9_\\-]+$');
+
+      allow create: if request.auth != null
+        && request.auth.uid == uid
+        && request.auth.token.email_verified == true
+        && uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && taskId.matches('^[a-zA-Z0-9_\\-]+$')
+        && attachmentId.matches('^[a-zA-Z0-9_\\-]+$')
+        && storageName.size() >= 1
+        && storageName.size() <= 180
+        && storageName.matches('^[a-zA-Z0-9._\\-]+$')
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 26214400
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('^(application/pdf|image/(jpeg|png|gif|webp)|text/(plain|csv|markdown)|application/(json|rtf|zip|x-zip-compressed|msword|vnd\\.ms-excel|vnd\\.ms-powerpoint|vnd\\.oasis\\.opendocument\\.(text|spreadsheet)|vnd\\.openxmlformats-officedocument\\.(wordprocessingml\\.document|spreadsheetml\\.sheet|presentationml\\.presentation)))$')
+        && request.resource.metadata != null
+        && request.resource.metadata.ownerUid == uid
+        && request.resource.metadata.taskId == taskId
+        && request.resource.metadata.attachmentId == attachmentId;
+
+      // Immutable binary blobs: prevent in-place overwrite
+      allow update: if false;
+
+      allow delete: if request.auth != null
+        && request.auth.uid == uid
+        && request.auth.token.email_verified == true
+        && uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && taskId.matches('^[a-zA-Z0-9_\\-]+$')
+        && attachmentId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+  }
+}

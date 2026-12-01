@@ -3,6 +3,7 @@ import { collection, getDocs, query, where } from 'firebase/firestore';
 import React from 'react';
 import { AttachmentPreviewModal } from './components/AttachmentPreviewModal';
 import { AuthGateScreen } from './components/AuthGateScreen';
+import { CompletedTasksSection } from './components/CompletedTasksSection';
 import { DesktopInspector } from './components/DesktopInspector';
 import { DesktopTaskRow } from './components/DesktopTaskRow';
 import { Icon } from './components/Icon';
@@ -18,11 +19,19 @@ import {
   OperationType,
 } from './firebase';
 import {
+  cloneAttachmentForDuplication,
+  downloadAttachment,
+  prepareAttachmentFile,
+} from './services/attachmentService';
+import {
   addAttachmentToTaskInFirestore,
   createTaskListInFirestore,
   createTaskWithAttachments,
+  deleteRecurringSeriesInFirestore,
   deleteTaskWithAttachmentsInFirestore,
   ensureUserProvisioned,
+  mapAttachmentSnapshot,
+  reconcilePendingRecurringTaskInFirestore,
   removeAttachmentFromTaskInFirestore,
   rescheduleOverdueTasksInFirestore,
   resetDemoDataInFirestore,
@@ -46,13 +55,25 @@ import {
   TaskList,
 } from './types';
 import {
+  AttachmentError,
+  attachmentHasBinarySource,
+  getPreviewStrategy,
+} from './utils/attachmentUtils';
+import {
+  CollapsedViewsMap,
+  getViewCollapseKey,
+  mergeCollapsedViews,
+  readLocalCollapsedViews,
+  setCollapsedStateForView,
+  writeLocalCollapsedViews,
+} from './utils/collapsePreferences';
+import { buildRecurrenceRule } from './utils/recurrenceEngine';
+import {
   addDaysIso,
   buildRecurrenceLabel,
   detectNaturalRecurrence,
   formatDayHeader,
-  formatFileSize,
   getListColorClasses,
-  inferAttachmentKind,
   isOverdue,
   isWithinNext7Days,
   TODAY_ISO,
@@ -125,12 +146,27 @@ export default function App() {
   const [showInlineRecurrenceMenu, setShowInlineRecurrenceMenu] = React.useState(false);
   const inlineFileInputRef = React.useRef<HTMLInputElement>(null);
 
-  // Modals
+  // Modals & attachment activity state
   const [desktopModalOpen, setDesktopModalOpen] = React.useState(false);
   const [mobileSheetOpen, setMobileSheetOpen] = React.useState(false);
   const [previewAttachment, setPreviewAttachment] = React.useState<Attachment | null>(
     null
   );
+  const [busyAttachmentId, setBusyAttachmentId] = React.useState<string | null>(
+    null
+  );
+
+  // Completed section collapse preferences (per user, per view)
+  const [collapsedViews, setCollapsedViews] = React.useState<CollapsedViewsMap>({});
+  const [pendingWriteTaskIds, setPendingWriteTaskIds] = React.useState<Set<string>>(
+    () => new Set()
+  );
+  const [offlinePendingTaskIds, setOfflinePendingTaskIds] = React.useState<string[]>([]);
+  const [isOnline, setIsOnline] = React.useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const togglingTaskIdsRef = React.useRef<Set<string>>(new Set());
+  const reconcilingTaskIdsRef = React.useRef<Set<string>>(new Set());
 
   // Toast feedback
   const [toastMessage, setToastMessage] = React.useState<string | null>(null);
@@ -139,7 +175,7 @@ export default function App() {
   const showToast = React.useCallback((msg: string) => {
     setToastMessage(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 2800);
+    toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 3000);
   }, []);
 
   // Sync dark class
@@ -151,6 +187,18 @@ export default function App() {
     }
   }, [darkMode]);
 
+  // Track browser online/offline transitions
+  React.useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
   // Listen to Firebase Auth state
   React.useEffect(() => {
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
@@ -160,7 +208,27 @@ export default function App() {
         setRawTasks([]);
         setLists([]);
         setAttachmentsByTaskId({});
+        setCollapsedViews({});
+        setPendingWriteTaskIds(new Set());
+        setOfflinePendingTaskIds([]);
         setSyncReady(false);
+      } else {
+        setCollapsedViews(readLocalCollapsedViews(firebaseUser.uid));
+        try {
+          const rawPending = window.localStorage.getItem(
+            `tempolist:pending-recurrence:v1:${firebaseUser.uid}`
+          );
+          if (rawPending) {
+            const parsed = JSON.parse(rawPending);
+            if (Array.isArray(parsed)) {
+              setOfflinePendingTaskIds(
+                parsed.filter((id): id is string => typeof id === 'string')
+              );
+            }
+          }
+        } catch {
+          setOfflinePendingTaskIds([]);
+        }
       }
     });
     return () => unsub();
@@ -182,12 +250,18 @@ export default function App() {
         unsubPrefs = subscribePreferences(user.uid, (prefs) => {
           setDarkMode(prefs.theme === 'dark');
           setSortMode(prefs.defaultSort);
+          setCollapsedViews((prev) => {
+            const merged = mergeCollapsedViews(prev, prefs.collapsedCompletedViews);
+            writeLocalCollapsedViews(user.uid, merged);
+            return merged;
+          });
         });
         unsubLists = subscribeLists(user.uid, (items) => {
           setLists(items);
         });
-        unsubTasks = subscribeTasks(user.uid, (items) => {
+        unsubTasks = subscribeTasks(user.uid, (items, pendingIds) => {
           setRawTasks(items);
+          setPendingWriteTaskIds(pendingIds);
           setSyncReady(true);
           setSelectedTaskId((prev) => {
             if (prev && items.some((t) => t.id === prev)) return prev;
@@ -242,19 +316,7 @@ export default function App() {
             )
           );
           if (cancelled) return;
-          const items: Attachment[] = snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              name: String(data.name ?? ''),
-              sizeBytes:
-                typeof data.sizeBytes === 'number' ? data.sizeBytes : undefined,
-              sizeLabel: String(data.sizeLabel ?? '0 KB'),
-              kind: data.kind ?? 'doc',
-              previewText: data.previewText ?? undefined,
-              dataUrl: data.inlinePreviewDataUrl ?? undefined,
-            };
-          });
+          const items: Attachment[] = snap.docs.map((d) => mapAttachmentSnapshot(d));
           setAttachmentsByTaskId((prev) => ({ ...prev, [t.id]: items }));
         } catch (err) {
           handleFirestoreError(err, OperationType.LIST, path);
@@ -280,6 +342,81 @@ export default function App() {
       })),
     [rawTasks, attachmentsByTaskId]
   );
+
+  // Persist offline pending recurrence IDs locally per user
+  const persistOfflinePendingIds = React.useCallback(
+    (uid: string, ids: string[]) => {
+      try {
+        window.localStorage.setItem(
+          `tempolist:pending-recurrence:v1:${uid}`,
+          JSON.stringify(ids)
+        );
+      } catch {
+        // Ignore storage errors in restricted environments
+      }
+    },
+    []
+  );
+
+  // Reconcile offline recurring task completions once connectivity returns and pending writes flush
+  React.useEffect(() => {
+    if (!user || !isOnline || offlinePendingTaskIds.length === 0) return;
+    const candidates = offlinePendingTaskIds.filter((id) => {
+      if (pendingWriteTaskIds.has(id)) return false;
+      if (reconcilingTaskIdsRef.current.has(id)) return false;
+      if (togglingTaskIdsRef.current.has(id)) return false;
+      return true;
+    });
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      const processedIds: string[] = [];
+      for (const taskId of candidates) {
+        if (cancelled) break;
+        const target = tasks.find((t) => t.id === taskId);
+        if (!target) {
+          processedIds.push(taskId);
+          continue;
+        }
+        reconcilingTaskIdsRef.current.add(taskId);
+        try {
+          const res = await reconcilePendingRecurringTaskInFirestore(user.uid, target);
+          if (!res.offlinePending) {
+            processedIds.push(taskId);
+            if (res.outcome === 'completed-generated' && res.nextDueDate) {
+              showToast(
+                `Sincronizzato: creata occorrenza per ${formatDayHeader(res.nextDueDate)}`
+              );
+            }
+          }
+        } catch {
+          // Leave in queue to retry on next snapshot/online transition
+        } finally {
+          reconcilingTaskIdsRef.current.delete(taskId);
+        }
+      }
+      if (!cancelled && processedIds.length > 0) {
+        setOfflinePendingTaskIds((prev) => {
+          const next = prev.filter((id) => !processedIds.includes(id));
+          persistOfflinePendingIds(user.uid, next);
+          return next;
+        });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user,
+    isOnline,
+    offlinePendingTaskIds,
+    pendingWriteTaskIds,
+    tasks,
+    persistOfflinePendingIds,
+    showToast,
+  ]);
 
   // Derived counts for sidebar
   const counts = React.useMemo(() => {
@@ -323,7 +460,7 @@ export default function App() {
     await signOut(auth);
   };
 
-  // CRUD handlers backed by Firestore
+  // CRUD handlers backed by Firestore & Firebase Storage
   const handleCreateTask = async (input: Omit<Task, 'id' | 'createdAtLabel'>) => {
     if (!user) return;
     try {
@@ -331,7 +468,12 @@ export default function App() {
       setSelectedTaskId(id);
       showToast(`Attività "${input.title}" aggiunta`);
     } catch (err) {
+      if (err instanceof AttachmentError) {
+        showToast(err.message);
+        throw err;
+      }
       setAsyncError(err instanceof Error ? err : new Error(String(err)));
+      throw err;
     }
   };
 
@@ -346,19 +488,43 @@ export default function App() {
 
   const handleToggleComplete = async (taskId: string) => {
     if (!user) return;
+    if (togglingTaskIdsRef.current.has(taskId)) return;
     const target = tasks.find((t) => t.id === taskId);
     if (!target) return;
+
+    togglingTaskIdsRef.current.add(taskId);
     try {
-      await toggleTaskCompletedInFirestore(user.uid, target);
-      if (!target.completed && target.recurrence.type !== 'none') {
+      const result = await toggleTaskCompletedInFirestore(user.uid, target);
+      if (result.outcome === 'reopened') {
+        setOfflinePendingTaskIds((prev) => {
+          if (!prev.includes(taskId)) return prev;
+          const next = prev.filter((id) => id !== taskId);
+          persistOfflinePendingIds(user.uid, next);
+          return next;
+        });
+      } else if (result.outcome === 'offline-queued' && result.offlinePending) {
+        setOfflinePendingTaskIds((prev) => {
+          if (prev.includes(taskId)) return prev;
+          const next = [...prev, taskId];
+          persistOfflinePendingIds(user.uid, next);
+          return next;
+        });
         showToast(
-          `Completata! Prossima occorrenza: ${
-            target.recurrence.nextOccurrence ?? target.recurrence.label
-          }`
+          'Completata offline: la prossima occorrenza verrà creata al ripristino della rete'
         );
+      } else if (result.outcome === 'completed-generated' && result.nextDueDate) {
+        showToast(
+          `Completata! Nuova occorrenza per ${formatDayHeader(result.nextDueDate)}`
+        );
+      } else if (result.outcome === 'completed-series-ended') {
+        showToast('Attività completata: serie ricorrente terminata');
+      } else if (result.outcome === 'completed-series-cancelled') {
+        showToast('Attività completata: serie ricorrente disattivata');
       }
     } catch (err) {
       setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      togglingTaskIdsRef.current.delete(taskId);
     }
   };
 
@@ -372,44 +538,143 @@ export default function App() {
       }
       showToast('Attività eliminata');
     } catch (err) {
+      if (err instanceof AttachmentError) {
+        showToast(err.message);
+        return;
+      }
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleDeleteSeries = async (task: Task) => {
+    if (!user) return;
+    const seriesId = task.recurrenceSeriesId || task.id;
+    try {
+      const removed = await deleteRecurringSeriesInFirestore(user.uid, seriesId);
+      if (
+        selectedTaskId &&
+        (selectedTaskId === task.id ||
+          tasks.find((t) => t.id === selectedTaskId)?.recurrenceSeriesId === seriesId)
+      ) {
+        const remaining = tasks.filter(
+          (t) => t.id !== seriesId && t.recurrenceSeriesId !== seriesId
+        );
+        setSelectedTaskId(remaining[0]?.id ?? null);
+      }
+      showToast(
+        removed === 1
+          ? 'Serie ricorrente eliminata'
+          : `Serie ricorrente eliminata (${removed} attività)`
+      );
+    } catch (err) {
+      if (err instanceof AttachmentError) {
+        showToast(err.message);
+        return;
+      }
       setAsyncError(err instanceof Error ? err : new Error(String(err)));
     }
   };
 
   const handleDuplicateTask = async (task: Task) => {
     if (!user) return;
-    await handleCreateTask({
-      title: `${task.title} (copia)`,
-      notes: task.notes,
-      completed: false,
-      dueDate: task.dueDate,
-      dueTime: task.dueTime,
-      reminder: task.reminder,
-      listId: task.listId,
-      priority: task.priority,
-      recurrence: task.recurrence,
-      subtasks: task.subtasks,
-      attachments: task.attachments,
-    });
+    try {
+      const clonedAttachments: Attachment[] = [];
+      for (const att of task.attachments) {
+        const cloned = await cloneAttachmentForDuplication(att, user.uid);
+        if (cloned.prepared) {
+          clonedAttachments.push({
+            id: cloned.prepared.id,
+            name: cloned.prepared.originalName,
+            originalName: cloned.prepared.originalName,
+            storageName: cloned.prepared.storageName,
+            mimeType: cloned.prepared.mimeType,
+            sizeBytes: cloned.prepared.sizeBytes,
+            sizeLabel: cloned.prepared.sizeLabel,
+            kind: cloned.prepared.kind,
+            sha256: cloned.prepared.sha256,
+            pendingUpload: cloned.prepared,
+          });
+        } else if (cloned.metadataOnly) {
+          clonedAttachments.push(cloned.metadataOnly);
+        }
+      }
+
+      await handleCreateTask({
+        title: `${task.title} (copia)`,
+        notes: task.notes,
+        completed: false,
+        dueDate: task.dueDate,
+        dueTime: task.dueTime,
+        reminder: task.reminder,
+        listId: task.listId,
+        priority: task.priority,
+        recurrence: task.recurrence,
+        subtasks: task.subtasks,
+        attachments: clonedAttachments,
+      });
+    } catch (err) {
+      if (err instanceof AttachmentError) {
+        showToast(err.message);
+        return;
+      }
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleOpenAttachment = async (att: Attachment) => {
+    if (!user) return;
+    const displayName = att.originalName ?? att.name;
+    const strategy = getPreviewStrategy(att.mimeType, displayName);
+
+    if (strategy === 'download' && attachmentHasBinarySource(att)) {
+      setBusyAttachmentId(att.id);
+      try {
+        await downloadAttachment(att, user.uid);
+        showToast(`Download avviato: ${displayName}`);
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : `Impossibile scaricare "${displayName}".`
+        );
+      } finally {
+        setBusyAttachmentId(null);
+      }
+      return;
+    }
+
+    setPreviewAttachment(att);
   };
 
   const handleAddAttachment = async (task: Task, att: Attachment) => {
     if (!user) return;
     try {
       await addAttachmentToTaskInFirestore(user.uid, task, att);
-      showToast(`Allegato "${att.name}" aggiunto`);
+      showToast(`Allegato "${att.originalName ?? att.name}" aggiunto`);
     } catch (err) {
+      if (err instanceof AttachmentError) {
+        showToast(err.message);
+        throw err;
+      }
       setAsyncError(err instanceof Error ? err : new Error(String(err)));
+      throw err;
     }
   };
 
   const handleRemoveAttachment = async (task: Task, attId: string) => {
     if (!user) return;
+    setBusyAttachmentId(attId);
     try {
       await removeAttachmentFromTaskInFirestore(user.uid, task, attId);
       showToast('Allegato rimosso');
     } catch (err) {
+      if (err instanceof AttachmentError) {
+        showToast(err.message);
+        return;
+      }
       setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setBusyAttachmentId(null);
     }
   };
 
@@ -429,12 +694,6 @@ export default function App() {
     const raw = inlineTitle.trim();
     if (!raw) return;
 
-    const { cleanedTitle, recurrence: detected } = detectNaturalRecurrence(raw);
-    const finalRecurrence =
-      inlineRecurrence.type !== 'none'
-        ? inlineRecurrence
-        : detected ?? buildRecurrenceLabel('none');
-
     const defaultDueDate =
       destination.kind === 'smart' && destination.id === 'inbox'
         ? null
@@ -442,52 +701,66 @@ export default function App() {
     const defaultListId =
       destination.kind === 'list' ? destination.id : null;
 
-    await handleCreateTask({
-      title: cleanedTitle || raw,
-      notes: '',
-      completed: false,
-      dueDate: defaultDueDate,
-      listId: defaultListId,
-      priority: 'none',
-      recurrence: finalRecurrence,
-      subtasks: [],
-      attachments: inlineAttachments,
-    });
+    const { cleanedTitle, recurrence: detected } = detectNaturalRecurrence(
+      raw,
+      defaultDueDate
+    );
+    const finalRecurrence =
+      inlineRecurrence.type !== 'none'
+        ? inlineRecurrence
+        : detected ?? buildRecurrenceLabel('none');
 
-    setInlineTitle('');
-    setInlineRecurrence(buildRecurrenceLabel('none'));
-    setInlineAttachments([]);
-    setShowInlineRecurrenceMenu(false);
+    try {
+      await handleCreateTask({
+        title: cleanedTitle || raw,
+        notes: '',
+        completed: false,
+        dueDate: defaultDueDate,
+        listId: defaultListId,
+        priority: 'none',
+        recurrence: finalRecurrence,
+        subtasks: [],
+        attachments: inlineAttachments,
+      });
+
+      setInlineTitle('');
+      setInlineRecurrence(buildRecurrenceLabel('none'));
+      setInlineAttachments([]);
+      setShowInlineRecurrenceMenu(false);
+    } catch {
+      // Toast already surfaced by handleCreateTask; keep draft so user can retry or remove attachment
+    }
   };
 
-  const handleInlineFiles = (fileList: FileList | null) => {
+  const handleInlineFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    Array.from(fileList).forEach((file) => {
-      const kind = inferAttachmentKind(file.name);
-      const baseAtt: Attachment = {
-        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name,
-        sizeBytes: file.size,
-        sizeLabel: formatFileSize(file.size),
-        kind,
-        previewText: `File locale allegato: ${file.name} (${formatFileSize(file.size)})`,
-      };
-      if (kind === 'image') {
-        const reader = new FileReader();
-        reader.onload = () => {
-          setInlineAttachments((prev) => [
-            ...prev,
-            {
-              ...baseAtt,
-              dataUrl: typeof reader.result === 'string' ? reader.result : undefined,
-            },
-          ]);
-        };
-        reader.readAsDataURL(file);
-      } else {
-        setInlineAttachments((prev) => [...prev, baseAtt]);
+    const preparedList: Attachment[] = [];
+    for (const file of Array.from(fileList)) {
+      try {
+        const prepared = await prepareAttachmentFile(file);
+        preparedList.push({
+          id: prepared.id,
+          name: prepared.originalName,
+          originalName: prepared.originalName,
+          storageName: prepared.storageName,
+          mimeType: prepared.mimeType,
+          sizeBytes: prepared.sizeBytes,
+          sizeLabel: prepared.sizeLabel,
+          kind: prepared.kind,
+          sha256: prepared.sha256,
+          pendingUpload: prepared,
+        });
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : `Impossibile allegare "${file.name}".`
+        );
       }
-    });
+    }
+    if (preparedList.length > 0) {
+      setInlineAttachments((prev) => [...prev, ...preparedList]);
+    }
   };
 
   const handleAddList = async (e: React.FormEvent) => {
@@ -537,6 +810,28 @@ export default function App() {
       }
     }
   };
+
+  const isViewCollapsed = React.useCallback(
+    (platform: 'desktop' | 'mobile', viewId: string) =>
+      Boolean(collapsedViews[getViewCollapseKey(platform, viewId)]),
+    [collapsedViews]
+  );
+
+  const handleToggleCollapseView = React.useCallback(
+    (platform: 'desktop' | 'mobile', viewId: string) => {
+      if (!user) return;
+      const viewKey = getViewCollapseKey(platform, viewId);
+      setCollapsedViews((prev) => {
+        const next = setCollapsedStateForView(prev, viewKey, !prev[viewKey]);
+        writeLocalCollapsedViews(user.uid, next);
+        void updatePreferencesInFirestore(user.uid, {
+          collapsedCompletedViews: next,
+        }).catch(() => undefined);
+        return next;
+      });
+    },
+    [user]
+  );
 
   const handleResetDemo = async () => {
     if (!user) return;
@@ -718,13 +1013,17 @@ export default function App() {
           onUpdateTask={handleUpdateTask}
           onToggleComplete={handleToggleComplete}
           onDeleteTask={handleDeleteTask}
-          onPreviewAttachment={setPreviewAttachment}
+          onDeleteSeries={handleDeleteSeries}
+          onPreviewAttachment={handleOpenAttachment}
           onAddAttachment={handleAddAttachment}
           onRemoveAttachment={handleRemoveAttachment}
+          busyAttachmentId={busyAttachmentId}
         />
         <AttachmentPreviewModal
           attachment={previewAttachment}
+          uid={user.uid}
           onClose={() => setPreviewAttachment(null)}
+          onToast={showToast}
         />
       </>
     );
@@ -1183,7 +1482,7 @@ export default function App() {
                     multiple
                     className="hidden"
                     onChange={(e) => {
-                      handleInlineFiles(e.target.files);
+                      void handleInlineFiles(e.target.files);
                       e.target.value = '';
                     }}
                   />
@@ -1233,10 +1532,12 @@ export default function App() {
               <div className="mt-2 p-2 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-md flex flex-wrap gap-1.5">
                 {(
                   [
-                    buildRecurrenceLabel('none'),
-                    buildRecurrenceLabel('daily'),
-                    buildRecurrenceLabel('weekly', [0]),
-                    buildRecurrenceLabel('monthly', [], 1),
+                    buildRecurrenceRule('none'),
+                    buildRecurrenceRule('daily'),
+                    buildRecurrenceRule('weekly', { weekdays: [0] }),
+                    buildRecurrenceRule('weekly', { interval: 2, weekdays: [0] }),
+                    buildRecurrenceRule('monthly', { dayOfMonth: 1 }),
+                    buildRecurrenceRule('yearly'),
                   ] as const
                 ).map((preset) => (
                   <button
@@ -1247,7 +1548,7 @@ export default function App() {
                       setShowInlineRecurrenceMenu(false);
                     }}
                     className={`px-3 py-1 rounded-full font-label text-label-md cursor-pointer ${
-                      inlineRecurrence.type === preset.type
+                      inlineRecurrence.label === preset.label
                         ? 'bg-app-primary text-app-on-primary'
                         : 'bg-app-surface-container text-app-on-surface hover:bg-app-primary-container'
                     }`}
@@ -1274,6 +1575,10 @@ export default function App() {
                 selectedTaskId={selectedTaskId}
                 onSelect={setSelectedTaskId}
                 onToggleComplete={handleToggleComplete}
+                completedCollapsed={isViewCollapsed('desktop', 'search')}
+                onToggleCompletedCollapse={() =>
+                  handleToggleCollapseView('desktop', 'search')
+                }
               />
             ) : destination.kind === 'smart' && destination.id === 'oggi' ? (
               <>
@@ -1335,26 +1640,18 @@ export default function App() {
                   )}
                 </section>
 
-                {/* Section: Completate */}
-                {todayCompletedTasks.length > 0 && (
-                  <section className="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-app-outline-variant/60">
-                    <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
-                      Completate ({todayCompletedTasks.length})
-                    </h2>
-                    <div className="flex flex-col gap-gutter-xs">
-                      {todayCompletedTasks.map((t) => (
-                        <DesktopTaskRow
-                          key={t.id}
-                          task={t}
-                          list={listLookup(t.listId)}
-                          selected={selectedTaskId === t.id}
-                          onSelect={() => setSelectedTaskId(t.id)}
-                          onToggleComplete={() => handleToggleComplete(t.id)}
-                        />
-                      ))}
-                    </div>
-                  </section>
-                )}
+                {/* Section: Completate (Collassabile) */}
+                <CompletedTasksSection
+                  tasks={todayCompletedTasks}
+                  collapsed={isViewCollapsed('desktop', 'oggi')}
+                  onToggleCollapse={() => handleToggleCollapseView('desktop', 'oggi')}
+                  variant="desktop"
+                  listLookup={listLookup}
+                  selectedTaskId={selectedTaskId}
+                  onSelectTask={setSelectedTaskId}
+                  onToggleComplete={handleToggleComplete}
+                  sectionId="desktop-oggi"
+                />
               </>
             ) : destination.kind === 'smart' && destination.id === 'prossimi-7' ? (
               <div className="flex flex-col gap-gutter-xl">
@@ -1417,6 +1714,25 @@ export default function App() {
                     </section>
                   );
                 })}
+                <CompletedTasksSection
+                  tasks={applyFilterAndSort(
+                    tasks.filter(
+                      (t) =>
+                        t.completed &&
+                        (isWithinNext7Days(t.dueDate) || t.completedAt === TODAY_ISO)
+                    )
+                  )}
+                  collapsed={isViewCollapsed('desktop', 'prossimi-7')}
+                  onToggleCollapse={() =>
+                    handleToggleCollapseView('desktop', 'prossimi-7')
+                  }
+                  variant="desktop"
+                  listLookup={listLookup}
+                  selectedTaskId={selectedTaskId}
+                  onSelectTask={setSelectedTaskId}
+                  onToggleComplete={handleToggleComplete}
+                  sectionId="desktop-prossimi-7"
+                />
               </div>
             ) : destination.kind === 'smart' && destination.id === 'inbox' ? (
               <DesktopFilteredTaskView
@@ -1432,6 +1748,11 @@ export default function App() {
                 onToggleComplete={handleToggleComplete}
                 onAddClick={() => setDesktopModalOpen(true)}
                 emptyTitle="Posta in arrivo vuota"
+                completedCollapsed={isViewCollapsed('desktop', 'inbox')}
+                onToggleCompletedCollapse={() =>
+                  handleToggleCollapseView('desktop', 'inbox')
+                }
+                sectionId="desktop-inbox"
               />
             ) : destination.kind === 'smart' && destination.id === 'ricorrenti' ? (
               <DesktopFilteredTaskView
@@ -1447,6 +1768,11 @@ export default function App() {
                 onToggleComplete={handleToggleComplete}
                 onAddClick={() => setDesktopModalOpen(true)}
                 emptyTitle="Nessuna attività ricorrente"
+                completedCollapsed={isViewCollapsed('desktop', 'ricorrenti')}
+                onToggleCompletedCollapse={() =>
+                  handleToggleCollapseView('desktop', 'ricorrenti')
+                }
+                sectionId="desktop-ricorrenti"
               />
             ) : (
               <DesktopFilteredTaskView
@@ -1472,6 +1798,11 @@ export default function App() {
                 onToggleComplete={handleToggleComplete}
                 onAddClick={() => setDesktopModalOpen(true)}
                 emptyTitle="Nessuna attività in questa lista"
+                completedCollapsed={isViewCollapsed('desktop', `list:${destination.id}`)}
+                onToggleCompletedCollapse={() =>
+                  handleToggleCollapseView('desktop', `list:${destination.id}`)
+                }
+                sectionId={`desktop-list-${destination.id}`}
               />
             )}
           </div>
@@ -1484,10 +1815,12 @@ export default function App() {
           onUpdateTask={handleUpdateTask}
           onToggleComplete={handleToggleComplete}
           onDeleteTask={handleDeleteTask}
+          onDeleteSeries={handleDeleteSeries}
           onDuplicateTask={handleDuplicateTask}
-          onPreviewAttachment={setPreviewAttachment}
+          onPreviewAttachment={handleOpenAttachment}
           onAddAttachment={handleAddAttachment}
           onRemoveAttachment={handleRemoveAttachment}
+          busyAttachmentId={busyAttachmentId}
         />
       </div>
 
@@ -1598,30 +1931,51 @@ export default function App() {
               <div className="h-14 rounded-md bg-app-surface-container-low animate-pulse" />
             </div>
           ) : searchQuery.trim() ? (
-            <section className="flex flex-col gap-gutter-sm">
-              <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide">
-                Risultati ({applyFilterAndSort(tasks).length})
-              </h2>
-              {applyFilterAndSort(tasks).length === 0 ? (
-                <EmptySectionState
-                  title="Nessun risultato trovato"
-                  actionLabel="Pulisci ricerca"
-                  onAction={() => setSearchQuery('')}
-                />
-              ) : (
-                <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
-                  {applyFilterAndSort(tasks).map((t) => (
-                    <MobileTaskRow
-                      key={t.id}
-                      task={t}
-                      list={listLookup(t.listId)}
-                      onOpen={() => setMobileDetailTaskId(t.id)}
-                      onToggleComplete={() => handleToggleComplete(t.id)}
-                    />
-                  ))}
+            (() => {
+              const matched = applyFilterAndSort(tasks);
+              const matchedActive = matched.filter((t) => !t.completed);
+              const matchedCompleted = matched.filter((t) => t.completed);
+              return (
+                <div className="flex flex-col gap-gutter-lg">
+                  <section className="flex flex-col gap-gutter-sm">
+                    <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+                      Risultati ({matchedActive.length})
+                    </h2>
+                    {matched.length === 0 ? (
+                      <EmptySectionState
+                        title="Nessun risultato trovato"
+                        actionLabel="Pulisci ricerca"
+                        onAction={() => setSearchQuery('')}
+                      />
+                    ) : matchedActive.length === 0 ? null : (
+                      <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
+                        {matchedActive.map((t) => (
+                          <MobileTaskRow
+                            key={t.id}
+                            task={t}
+                            list={listLookup(t.listId)}
+                            onOpen={() => setMobileDetailTaskId(t.id)}
+                            onToggleComplete={() => handleToggleComplete(t.id)}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                  <CompletedTasksSection
+                    tasks={matchedCompleted}
+                    collapsed={isViewCollapsed('mobile', 'search')}
+                    onToggleCollapse={() =>
+                      handleToggleCollapseView('mobile', 'search')
+                    }
+                    variant="mobile"
+                    listLookup={listLookup}
+                    onOpenMobileDetail={setMobileDetailTaskId}
+                    onToggleComplete={handleToggleComplete}
+                    sectionId="mobile-search"
+                  />
                 </div>
-              )}
-            </section>
+              );
+            })()
           ) : mobileTab === 'oggi' ? (
             <>
               {/* Quick Summary Bar */}
@@ -1691,43 +2045,17 @@ export default function App() {
                 )}
               </section>
 
-              {/* Group: Completate */}
-              {todayCompletedTasks.length > 0 && (
-                <section className="flex flex-col gap-gutter-sm">
-                  <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
-                    Completate ({todayCompletedTasks.length})
-                  </h2>
-                  <div className="rounded-md bg-app-surface-container-low border border-app-outline-variant/60 divide-y divide-app-outline-variant/40">
-                    {todayCompletedTasks.map((t) => (
-                      <div
-                        key={t.id}
-                        onClick={() => setMobileDetailTaskId(t.id)}
-                        className="p-gutter-md flex items-center gap-gutter-md cursor-pointer"
-                      >
-                        <button
-                          type="button"
-                          aria-label={`Riapri ${t.title}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleToggleComplete(t.id);
-                          }}
-                          className="text-app-success shrink-0"
-                        >
-                          <Icon name="check_circle" size={20} filled />
-                        </button>
-                        <span className="font-body text-body-md text-app-on-surface-variant line-through truncate">
-                          {t.title}
-                        </span>
-                        {t.recurrence.type !== 'none' && (
-                          <span className="ml-auto font-label text-label-md text-app-on-surface-variant shrink-0">
-                            {t.recurrence.label}
-                          </span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              )}
+              {/* Group: Completate (Collassabile) */}
+              <CompletedTasksSection
+                tasks={todayCompletedTasks}
+                collapsed={isViewCollapsed('mobile', 'oggi')}
+                onToggleCollapse={() => handleToggleCollapseView('mobile', 'oggi')}
+                variant="mobile"
+                listLookup={listLookup}
+                onOpenMobileDetail={setMobileDetailTaskId}
+                onToggleComplete={handleToggleComplete}
+                sectionId="mobile-oggi"
+              />
             </>
           ) : mobileTab === 'calendario' ? (
             <div className="flex flex-col gap-gutter-lg">
@@ -1758,74 +2086,124 @@ export default function App() {
                 })}
               </div>
 
-              <section className="flex flex-col gap-gutter-sm">
-                <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide">
-                  {formatDayHeader(mobileCalendarDay)}
-                </h2>
-                {(() => {
-                  const dayList = tasks.filter(
+              {(() => {
+                const dayActive = applyFilterAndSort(
+                  tasks.filter(
                     (t) => !t.completed && t.dueDate === mobileCalendarDay
-                  );
-                  if (dayList.length === 0) {
-                    return (
-                      <EmptySectionState
-                        title="Nessuna attività pianificata"
-                        actionLabel="Aggiungi per questo giorno"
-                        onAction={() => setMobileSheetOpen(true)}
-                      />
-                    );
-                  }
-                  return (
-                    <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
-                      {dayList.map((t) => (
-                        <MobileTaskRow
-                          key={t.id}
-                          task={t}
-                          list={listLookup(t.listId)}
-                          onOpen={() => setMobileDetailTaskId(t.id)}
-                          onToggleComplete={() => handleToggleComplete(t.id)}
+                  )
+                );
+                const dayCompleted = applyFilterAndSort(
+                  tasks.filter(
+                    (t) => t.completed && t.dueDate === mobileCalendarDay
+                  )
+                );
+                return (
+                  <>
+                    <section className="flex flex-col gap-gutter-sm">
+                      <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+                        {formatDayHeader(mobileCalendarDay)} ({dayActive.length})
+                      </h2>
+                      {dayActive.length === 0 ? (
+                        <EmptySectionState
+                          title="Nessuna attività pianificata"
+                          actionLabel="Aggiungi per questo giorno"
+                          onAction={() => setMobileSheetOpen(true)}
                         />
-                      ))}
-                    </div>
-                  );
-                })()}
-              </section>
+                      ) : (
+                        <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
+                          {dayActive.map((t) => (
+                            <MobileTaskRow
+                              key={t.id}
+                              task={t}
+                              list={listLookup(t.listId)}
+                              onOpen={() => setMobileDetailTaskId(t.id)}
+                              onToggleComplete={() => handleToggleComplete(t.id)}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                    <CompletedTasksSection
+                      tasks={dayCompleted}
+                      collapsed={isViewCollapsed('mobile', 'calendario')}
+                      onToggleCollapse={() =>
+                        handleToggleCollapseView('mobile', 'calendario')
+                      }
+                      variant="mobile"
+                      listLookup={listLookup}
+                      onOpenMobileDetail={setMobileDetailTaskId}
+                      onToggleComplete={handleToggleComplete}
+                      sectionId="mobile-calendario"
+                    />
+                  </>
+                );
+              })()}
             </div>
           ) : mobileTab === 'liste' ? (
             mobileSelectedListId ? (
-              <section className="flex flex-col gap-gutter-sm">
-                {(() => {
-                  const listTasks = tasks.filter(
+              (() => {
+                const listActive = applyFilterAndSort(
+                  tasks.filter(
                     (t) =>
                       !t.completed &&
                       (mobileSelectedListId === 'inbox'
                         ? t.listId === null
                         : t.listId === mobileSelectedListId)
-                  );
-                  if (listTasks.length === 0) {
-                    return (
-                      <EmptySectionState
-                        title="Nessuna attività in questa lista"
-                        actionLabel="Aggiungi attività"
-                        onAction={() => setMobileSheetOpen(true)}
-                      />
-                    );
-                  }
-                  return (
-                    <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
-                      {listTasks.map((t) => (
-                        <MobileTaskRow
-                          key={t.id}
-                          task={t}
-                          list={listLookup(t.listId)}
-                          onOpen={() => setMobileDetailTaskId(t.id)}
-                          onToggleComplete={() => handleToggleComplete(t.id)}
+                  )
+                );
+                const listCompleted = applyFilterAndSort(
+                  tasks.filter(
+                    (t) =>
+                      t.completed &&
+                      (mobileSelectedListId === 'inbox'
+                        ? t.listId === null
+                        : t.listId === mobileSelectedListId)
+                  )
+                );
+                return (
+                  <div className="flex flex-col gap-gutter-lg">
+                    <section className="flex flex-col gap-gutter-sm">
+                      {listActive.length === 0 ? (
+                        <EmptySectionState
+                          title="Nessuna attività in questa lista"
+                          actionLabel="Aggiungi attività"
+                          onAction={() => setMobileSheetOpen(true)}
                         />
-                      ))}
-                    </div>
-                  );
-                })()}
-              </section>
+                      ) : (
+                        <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
+                          {listActive.map((t) => (
+                            <MobileTaskRow
+                              key={t.id}
+                              task={t}
+                              list={listLookup(t.listId)}
+                              onOpen={() => setMobileDetailTaskId(t.id)}
+                              onToggleComplete={() => handleToggleComplete(t.id)}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                    <CompletedTasksSection
+                      tasks={listCompleted}
+                      collapsed={isViewCollapsed(
+                        'mobile',
+                        `liste:${mobileSelectedListId}`
+                      )}
+                      onToggleCollapse={() =>
+                        handleToggleCollapseView(
+                          'mobile',
+                          `liste:${mobileSelectedListId}`
+                        )
+                      }
+                      variant="mobile"
+                      listLookup={listLookup}
+                      onOpenMobileDetail={setMobileDetailTaskId}
+                      onToggleComplete={handleToggleComplete}
+                      sectionId={`mobile-liste-${mobileSelectedListId}`}
+                    />
+                  </div>
+                );
+              })()
             ) : (
               <div className="flex flex-col gap-gutter-sm">
                 <button
@@ -1868,24 +2246,54 @@ export default function App() {
               </div>
             )
           ) : (
-            <section className="flex flex-col gap-gutter-sm">
-              <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
-                Attività ricorrenti ({counts.ricorrenti})
-              </h2>
-              <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
-                {tasks
-                  .filter((t) => !t.completed && t.recurrence.type !== 'none')
-                  .map((t) => (
-                    <MobileTaskRow
-                      key={t.id}
-                      task={t}
-                      list={listLookup(t.listId)}
-                      onOpen={() => setMobileDetailTaskId(t.id)}
-                      onToggleComplete={() => handleToggleComplete(t.id)}
-                    />
-                  ))}
-              </div>
-            </section>
+            (() => {
+              const recurringActive = applyFilterAndSort(
+                tasks.filter((t) => !t.completed && t.recurrence.type !== 'none')
+              );
+              const recurringCompleted = applyFilterAndSort(
+                tasks.filter((t) => t.completed && t.recurrence.type !== 'none')
+              );
+              return (
+                <div className="flex flex-col gap-gutter-lg">
+                  <section className="flex flex-col gap-gutter-sm">
+                    <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+                      Attività ricorrenti ({recurringActive.length})
+                    </h2>
+                    {recurringActive.length === 0 ? (
+                      <EmptySectionState
+                        title="Nessuna attività ricorrente attiva"
+                        actionLabel="Nuova attività"
+                        onAction={() => setMobileSheetOpen(true)}
+                      />
+                    ) : (
+                      <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
+                        {recurringActive.map((t) => (
+                          <MobileTaskRow
+                            key={t.id}
+                            task={t}
+                            list={listLookup(t.listId)}
+                            onOpen={() => setMobileDetailTaskId(t.id)}
+                            onToggleComplete={() => handleToggleComplete(t.id)}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                  <CompletedTasksSection
+                    tasks={recurringCompleted}
+                    collapsed={isViewCollapsed('mobile', 'ricorrenti')}
+                    onToggleCollapse={() =>
+                      handleToggleCollapseView('mobile', 'ricorrenti')
+                    }
+                    variant="mobile"
+                    listLookup={listLookup}
+                    onOpenMobileDetail={setMobileDetailTaskId}
+                    onToggleComplete={handleToggleComplete}
+                    sectionId="mobile-ricorrenti"
+                  />
+                </div>
+              );
+            })()
           )}
         </main>
 
@@ -1966,7 +2374,9 @@ export default function App() {
 
       <AttachmentPreviewModal
         attachment={previewAttachment}
+        uid={user.uid}
         onClose={() => setPreviewAttachment(null)}
+        onToast={showToast}
       />
 
       {toastMessage && (
@@ -2013,6 +2423,9 @@ interface DesktopFilteredTaskViewProps {
   onToggleComplete: (id: string) => void;
   onAddClick: () => void;
   emptyTitle: string;
+  completedCollapsed: boolean;
+  onToggleCompletedCollapse: () => void;
+  sectionId: string;
 }
 
 const DesktopFilteredTaskView: React.FC<DesktopFilteredTaskViewProps> = ({
@@ -2024,6 +2437,9 @@ const DesktopFilteredTaskView: React.FC<DesktopFilteredTaskViewProps> = ({
   onToggleComplete,
   onAddClick,
   emptyTitle,
+  completedCollapsed,
+  onToggleCompletedCollapse,
+  sectionId,
 }) => (
   <>
     <section className="flex flex-col gap-gutter-sm">
@@ -2052,25 +2468,17 @@ const DesktopFilteredTaskView: React.FC<DesktopFilteredTaskViewProps> = ({
       )}
     </section>
 
-    {completedTasks.length > 0 && (
-      <section className="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-app-outline-variant/60">
-        <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
-          Completate ({completedTasks.length})
-        </h2>
-        <div className="flex flex-col gap-gutter-xs">
-          {completedTasks.map((t) => (
-            <DesktopTaskRow
-              key={t.id}
-              task={t}
-              list={listLookup(t.listId)}
-              selected={selectedTaskId === t.id}
-              onSelect={() => onSelect(t.id)}
-              onToggleComplete={() => onToggleComplete(t.id)}
-            />
-          ))}
-        </div>
-      </section>
-    )}
+    <CompletedTasksSection
+      tasks={completedTasks}
+      collapsed={completedCollapsed}
+      onToggleCollapse={onToggleCompletedCollapse}
+      variant="desktop"
+      listLookup={listLookup}
+      selectedTaskId={selectedTaskId}
+      onSelectTask={onSelect}
+      onToggleComplete={onToggleComplete}
+      sectionId={sectionId}
+    />
   </>
 );
 
@@ -2080,6 +2488,8 @@ interface DesktopSearchResultsProps {
   selectedTaskId: string | null;
   onSelect: (id: string) => void;
   onToggleComplete: (id: string) => void;
+  completedCollapsed: boolean;
+  onToggleCompletedCollapse: () => void;
 }
 
 const DesktopSearchResults: React.FC<DesktopSearchResultsProps> = ({
@@ -2088,30 +2498,51 @@ const DesktopSearchResults: React.FC<DesktopSearchResultsProps> = ({
   selectedTaskId,
   onSelect,
   onToggleComplete,
-}) => (
-  <section className="flex flex-col gap-gutter-sm">
-    <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
-      Risultati ({tasks.length})
-    </h2>
-    {tasks.length === 0 ? (
-      <div className="p-gutter-xl rounded-md bg-app-surface-container-low border border-app-outline-variant text-center">
-        <p className="font-body text-body-md text-app-on-surface-variant">
-          Nessuna attività o allegato corrisponde alla ricerca.
-        </p>
-      </div>
-    ) : (
-      <div className="flex flex-col gap-gutter-xs">
-        {tasks.map((t) => (
-          <DesktopTaskRow
-            key={t.id}
-            task={t}
-            list={listLookup(t.listId)}
-            selected={selectedTaskId === t.id}
-            onSelect={() => onSelect(t.id)}
-            onToggleComplete={() => onToggleComplete(t.id)}
-          />
-        ))}
-      </div>
-    )}
-  </section>
-);
+  completedCollapsed,
+  onToggleCompletedCollapse,
+}) => {
+  const activeResults = tasks.filter((t) => !t.completed);
+  const completedResults = tasks.filter((t) => t.completed);
+
+  return (
+    <div className="flex flex-col gap-gutter-xl">
+      <section className="flex flex-col gap-gutter-sm">
+        <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+          Risultati ({activeResults.length})
+        </h2>
+        {tasks.length === 0 ? (
+          <div className="p-gutter-xl rounded-md bg-app-surface-container-low border border-app-outline-variant text-center">
+            <p className="font-body text-body-md text-app-on-surface-variant">
+              Nessuna attività o allegato corrisponde alla ricerca.
+            </p>
+          </div>
+        ) : activeResults.length === 0 ? null : (
+          <div className="flex flex-col gap-gutter-xs">
+            {activeResults.map((t) => (
+              <DesktopTaskRow
+                key={t.id}
+                task={t}
+                list={listLookup(t.listId)}
+                selected={selectedTaskId === t.id}
+                onSelect={() => onSelect(t.id)}
+                onToggleComplete={() => onToggleComplete(t.id)}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
+      <CompletedTasksSection
+        tasks={completedResults}
+        collapsed={completedCollapsed}
+        onToggleCollapse={onToggleCompletedCollapse}
+        variant="desktop"
+        listLookup={listLookup}
+        selectedTaskId={selectedTaskId}
+        onSelectTask={onSelect}
+        onToggleComplete={onToggleComplete}
+        sectionId="desktop-search"
+      />
+    </div>
+  );
+};

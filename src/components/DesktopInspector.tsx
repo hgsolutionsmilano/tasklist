@@ -1,14 +1,14 @@
 import React from 'react';
+import { prepareAttachmentFile } from '../services/attachmentService';
 import { Attachment, Task, TaskList } from '../types';
 import {
   cyclePriority,
-  formatFileSize,
   formatTaskScheduleLine,
   getListColorClasses,
   getPriorityMeta,
-  inferAttachmentKind,
   TODAY_ISO,
 } from '../utils/taskHelpers';
+import { refreshRecurrencePreview } from '../utils/recurrenceEngine';
 import { AttachmentCard } from './AttachmentCard';
 import { Icon } from './Icon';
 import { RecurrenceEditor } from './RecurrenceEditor';
@@ -19,10 +19,12 @@ interface DesktopInspectorProps {
   onUpdateTask: (taskId: string, patch: Partial<Task>) => void;
   onToggleComplete: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
+  onDeleteSeries?: (task: Task) => void;
   onDuplicateTask: (task: Task) => void;
   onPreviewAttachment: (att: Attachment) => void;
-  onAddAttachment: (task: Task, att: Attachment) => void;
-  onRemoveAttachment: (task: Task, attId: string) => void;
+  onAddAttachment: (task: Task, att: Attachment) => Promise<void>;
+  onRemoveAttachment: (task: Task, attId: string) => Promise<void>;
+  busyAttachmentId?: string | null;
 }
 
 export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
@@ -31,10 +33,12 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
   onUpdateTask,
   onToggleComplete,
   onDeleteTask,
+  onDeleteSeries,
   onDuplicateTask,
   onPreviewAttachment,
   onAddAttachment,
   onRemoveAttachment,
+  busyAttachmentId = null,
 }) => {
   const [editingTitle, setEditingTitle] = React.useState(false);
   const [titleDraft, setTitleDraft] = React.useState('');
@@ -45,6 +49,8 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
   const [showMoreMenu, setShowMoreMenu] = React.useState(false);
   const [addingSubtask, setAddingSubtask] = React.useState(false);
   const [subtaskDraft, setSubtaskDraft] = React.useState('');
+  const [uploadingAttachment, setUploadingAttachment] = React.useState(false);
+  const [attachmentError, setAttachmentError] = React.useState<string | null>(null);
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
@@ -59,6 +65,7 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
       setShowMoreMenu(false);
       setAddingSubtask(false);
       setSubtaskDraft('');
+      setAttachmentError(null);
     }
   }, [task?.id]);
 
@@ -110,31 +117,36 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
     }
   };
 
-  const handleFiles = (fileList: FileList | null) => {
+  const handleFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    Array.from(fileList).forEach((file) => {
-      const kind = inferAttachmentKind(file.name);
-      const baseAtt: Attachment = {
-        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name,
-        sizeBytes: file.size,
-        sizeLabel: formatFileSize(file.size),
-        kind,
-        previewText: `File locale allegato: ${file.name} (${formatFileSize(file.size)})`,
-      };
-      if (kind === 'image') {
-        const reader = new FileReader();
-        reader.onload = () => {
-          onAddAttachment(task, {
-            ...baseAtt,
-            dataUrl: typeof reader.result === 'string' ? reader.result : undefined,
-          });
+    setAttachmentError(null);
+    setUploadingAttachment(true);
+    try {
+      for (const file of Array.from(fileList)) {
+        const prepared = await prepareAttachmentFile(file);
+        const att: Attachment = {
+          id: prepared.id,
+          name: prepared.originalName,
+          originalName: prepared.originalName,
+          storageName: prepared.storageName,
+          mimeType: prepared.mimeType,
+          sizeBytes: prepared.sizeBytes,
+          sizeLabel: prepared.sizeLabel,
+          kind: prepared.kind,
+          sha256: prepared.sha256,
+          pendingUpload: prepared,
         };
-        reader.readAsDataURL(file);
-      } else {
-        onAddAttachment(task, baseAtt);
+        await onAddAttachment(task, att);
       }
-    });
+    } catch (err) {
+      setAttachmentError(
+        err instanceof Error
+          ? err.message
+          : 'Errore durante il caricamento dell’allegato.'
+      );
+    } finally {
+      setUploadingAttachment(false);
+    }
   };
 
   const handleAddSubtask = (e: React.FormEvent) => {
@@ -255,7 +267,7 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
             </button>
 
             {showMoreMenu && (
-              <div className="absolute right-0 top-full mt-1 z-20 w-48 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
+              <div className="absolute right-0 top-full mt-1 z-20 w-56 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
                 <button
                   type="button"
                   onClick={() => {
@@ -267,6 +279,20 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
                   <Icon name="content_copy" size={16} />
                   <span>Duplica attività</span>
                 </button>
+                {(task.recurrence.type !== 'none' || Boolean(task.recurrenceSeriesId)) &&
+                  onDeleteSeries && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        onDeleteSeries(task);
+                      }}
+                      className="px-3 py-2 text-left text-body-md text-app-error hover:bg-app-surface-container flex items-center gap-2 cursor-pointer"
+                    >
+                      <Icon name="delete_sweep" size={16} />
+                      <span>Elimina serie ricorrente</span>
+                    </button>
+                  )}
                 <button
                   type="button"
                   onClick={() => {
@@ -367,9 +393,15 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
               <input
                 type="date"
                 value={task.dueDate ?? ''}
-                onChange={(e) =>
-                  onUpdateTask(task.id, { dueDate: e.target.value || null })
-                }
+                onChange={(e) => {
+                  const nextDue = e.target.value || null;
+                  onUpdateTask(task.id, {
+                    dueDate: nextDue,
+                    ...(task.recurrence.type !== 'none'
+                      ? { recurrence: refreshRecurrencePreview(task.recurrence, nextDue) }
+                      : {}),
+                  });
+                }}
                 className="px-2 py-1 rounded border border-app-outline-variant bg-app-surface-container-lowest text-label-md text-app-on-surface"
               />
               <input
@@ -420,6 +452,7 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
                   onUpdateTask(task.id, { recurrence: nextRule })
                 }
                 variant="compact"
+                referenceDate={task.dueDate}
               />
             </div>
           )}
@@ -521,11 +554,16 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
             </h3>
             <button
               type="button"
+              disabled={uploadingAttachment}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-gutter-xs font-label text-label-lg text-app-primary hover:underline cursor-pointer"
+              className="inline-flex items-center gap-gutter-xs font-label text-label-lg text-app-primary hover:underline cursor-pointer disabled:opacity-50"
             >
-              <Icon name="upload_file" size={16} />
-              Allega file
+              <Icon
+                name={uploadingAttachment ? 'sync' : 'upload_file'}
+                size={16}
+                className={uploadingAttachment ? 'animate-spin' : undefined}
+              />
+              {uploadingAttachment ? 'Caricamento...' : 'Allega file'}
             </button>
             <input
               ref={fileInputRef}
@@ -533,15 +571,26 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
               multiple
               className="hidden"
               onChange={(e) => {
-                handleFiles(e.target.files);
+                void handleFiles(e.target.files);
                 e.target.value = '';
               }}
             />
           </div>
 
+          {attachmentError && (
+            <p
+              role="alert"
+              className="px-gutter-md py-gutter-xs rounded border border-app-error/40 bg-app-error-container/20 font-body text-label-md text-app-error"
+            >
+              {attachmentError}
+            </p>
+          )}
+
           {task.attachments.length === 0 ? (
             <div
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                if (!uploadingAttachment) fileInputRef.current?.click();
+              }}
               className="p-gutter-md rounded border border-dashed border-app-outline-variant bg-app-surface-container-low/50 text-center cursor-pointer hover:border-app-primary transition-colors"
             >
               <p className="font-label text-label-md text-app-on-surface-variant">
@@ -555,8 +604,11 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
                   key={att.id}
                   attachment={att}
                   size="compact"
+                  busy={busyAttachmentId === att.id}
                   onPreview={onPreviewAttachment}
-                  onRemove={(attId) => onRemoveAttachment(task, attId)}
+                  onRemove={(attId) => {
+                    void onRemoveAttachment(task, attId);
+                  }}
                 />
               ))}
             </div>

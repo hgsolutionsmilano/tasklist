@@ -70,6 +70,10 @@
         "seeded": {
           "type": "boolean"
         },
+        "collapsedCompletedViews": {
+          "type": "object",
+          "description": "Mappa booleana limitata (max 50 chiavi) dello stato di collassamento per vista delle attività completate."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -166,7 +170,7 @@
         },
         "recurrence": {
           "type": "object",
-          "description": "Mappa nativa della regola di ricorrenza (type, weekdays, dayOfMonth, intervalDays, label, nextOccurrence, endCondition)."
+          "description": "Mappa nativa della regola di ricorrenza (type, weekdays, dayOfMonth, monthOfYear, intervalDays, interval, unit, endDate, label, nextOccurrence, endCondition)."
         },
         "subtasks": {
           "type": "array",
@@ -178,6 +182,24 @@
         "createdAtLabel": {
           "type": "string",
           "maxLength": 32
+        },
+        "recurrenceSeriesId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "occurrenceIndex": {
+          "type": "integer"
+        },
+        "previousOccurrenceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nextOccurrenceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "createdAt": {
           "type": "string",
@@ -209,7 +231,7 @@
     },
     "TaskAttachment": {
       "title": "TaskAttachment",
-      "description": "Allegato nella subcollection dedicata di un'attività, con metadati e anteprima leggera entro il limite sicuro Firestore.",
+      "description": "Allegato nella subcollection dedicata di un'attività, con metadati completi e riferimento a Firebase Storage (mantenendo compatibilità con allegati storici).",
       "type": "object",
       "properties": {
         "uid": {
@@ -229,6 +251,20 @@
           "minLength": 1,
           "maxLength": 180
         },
+        "originalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "storageName": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128
+        },
         "sizeBytes": {
           "type": "integer"
         },
@@ -242,6 +278,31 @@
           "enum": ["pdf", "sheet", "image", "doc"],
           "maxLength": 10
         },
+        "storagePath": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Percorso oggetto privato su Firebase Storage (o null per allegati dimostrativi/storici)."
+        },
+        "sharedStorageRef": {
+          "type": "boolean",
+          "description": "True se l'allegato condivide un riferimento Storage immutabile da una precedente occorrenza ricorrente."
+        },
+        "sourceTaskId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceAttachmentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "Checksum SHA-256 dei byte originali per verifica integrità download."
+        },
         "previewText": {
           "type": "string",
           "maxLength": 2000
@@ -253,19 +314,54 @@
         "createdAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "uploadedAt": {
+          "type": "string",
+          "format": "date-time"
         }
       },
       "required": [
         "uid",
         "taskId",
         "name",
+        "originalName",
+        "storageName",
+        "mimeType",
         "sizeBytes",
         "sizeLabel",
         "kind",
+        "storagePath",
+        "sha256",
         "previewText",
         "inlinePreviewDataUrl",
-        "createdAt"
+        "createdAt",
+        "uploadedAt"
       ]
+    },
+    "RecurrenceSeries": {
+      "title": "RecurrenceSeries",
+      "description": "Stato di ciclo di vita di una serie ricorrente (per interruzione/cancellazione sicura anche offline).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "active", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -288,6 +384,10 @@
     "/users/{uid}/tasks/{taskId}/attachments/{attachmentId}": {
       "schema": { "$ref": "#/entities/TaskAttachment" },
       "description": "Subcollection dedicata agli allegati di ciascuna attività."
+    },
+    "/users/{uid}/recurrenceSeries/{seriesId}": {
+      "schema": { "$ref": "#/entities/RecurrenceSeries" },
+      "description": "Registro stato serie ricorrenti per prevenire rigenerazione dopo eliminazione della serie."
     }
   }
 }

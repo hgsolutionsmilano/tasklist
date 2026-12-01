@@ -1,16 +1,16 @@
 import React from 'react';
+import { prepareAttachmentFile } from '../services/attachmentService';
 import { Attachment, Priority, RecurrenceRule, Task, TaskList } from '../types';
 import {
   addDaysIso,
   buildRecurrenceLabel,
   cyclePriority,
-  formatFileSize,
   formatTaskScheduleLine,
   getListColorClasses,
   getPriorityMeta,
-  inferAttachmentKind,
   TODAY_ISO,
 } from '../utils/taskHelpers';
+import { refreshRecurrencePreview } from '../utils/recurrenceEngine';
 import { Icon } from './Icon';
 import { RecurrenceEditor } from './RecurrenceEditor';
 
@@ -20,7 +20,7 @@ interface QuickAddDesktopModalProps {
   defaultListId: string | null;
   defaultDueDate: string | null;
   onClose: () => void;
-  onCreateTask: (task: Omit<Task, 'id' | 'createdAtLabel'>) => void;
+  onCreateTask: (task: Omit<Task, 'id' | 'createdAtLabel'>) => Promise<void>;
 }
 
 export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
@@ -44,6 +44,8 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
   const [showDatePicker, setShowDatePicker] = React.useState(false);
   const [showListPicker, setShowListPicker] = React.useState(false);
   const [isDragging, setIsDragging] = React.useState(false);
+  const [submitting, setSubmitting] = React.useState(false);
+  const [attachmentError, setAttachmentError] = React.useState<string | null>(null);
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const titleInputRef = React.useRef<HTMLInputElement>(null);
@@ -60,6 +62,8 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
       setAttachments([]);
       setShowDatePicker(false);
       setShowListPicker(false);
+      setSubmitting(false);
+      setAttachmentError(null);
       setTimeout(() => titleInputRef.current?.focus(), 40);
     }
   }, [open, defaultListId, defaultDueDate]);
@@ -67,65 +71,90 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
   React.useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !submitting) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open, onClose, submitting]);
 
   if (!open) return null;
 
   const selectedList = lists.find((l) => l.id === listId) ?? null;
   const priorityMeta = getPriorityMeta(priority);
 
-  const handleFiles = (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    Array.from(fileList).forEach((file) => {
-      const kind = inferAttachmentKind(file.name);
-      const baseAtt: Attachment = {
-        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name,
-        sizeBytes: file.size,
-        sizeLabel: formatFileSize(file.size),
-        kind,
-        previewText: `File locale allegato: ${file.name} (${formatFileSize(file.size)})`,
-      };
-      if (kind === 'image') {
-        const reader = new FileReader();
-        reader.onload = () => {
-          setAttachments((prev) => [
-            ...prev,
-            { ...baseAtt, dataUrl: typeof reader.result === 'string' ? reader.result : undefined },
-          ]);
-        };
-        reader.readAsDataURL(file);
-      } else {
-        setAttachments((prev) => [...prev, baseAtt]);
-      }
-    });
+  const updateDueDate = (nextDue: string | null) => {
+    setDueDate(nextDue);
+    setRecurrence((prev) =>
+      prev.type === 'none' ? prev : refreshRecurrencePreview(prev, nextDue)
+    );
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setAttachmentError(null);
+    const preparedList: Attachment[] = [];
+    for (const file of Array.from(fileList)) {
+      try {
+        const prepared = await prepareAttachmentFile(file);
+        preparedList.push({
+          id: prepared.id,
+          name: prepared.originalName,
+          originalName: prepared.originalName,
+          storageName: prepared.storageName,
+          mimeType: prepared.mimeType,
+          sizeBytes: prepared.sizeBytes,
+          sizeLabel: prepared.sizeLabel,
+          kind: prepared.kind,
+          sha256: prepared.sha256,
+          pendingUpload: prepared,
+        });
+      } catch (err) {
+        setAttachmentError(
+          err instanceof Error
+            ? err.message
+            : `Impossibile allegare "${file.name}".`
+        );
+      }
+    }
+    if (preparedList.length > 0) {
+      setAttachments((prev) => [...prev, ...preparedList]);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     const trimmed = title.trim();
     if (!trimmed) {
       titleInputRef.current?.focus();
       return;
     }
-    onCreateTask({
-      title: trimmed,
-      notes: notes.trim(),
-      completed: false,
-      dueDate,
-      dueTime: dueDate ? dueTime || undefined : undefined,
-      reminder: dueDate && dueTime ? 'Promemoria 15 min prima' : undefined,
-      listId,
-      priority,
-      recurrence,
-      subtasks: [],
-      attachments,
-    });
-    onClose();
+    setSubmitting(true);
+    setAttachmentError(null);
+    try {
+      await onCreateTask({
+        title: trimmed,
+        notes: notes.trim(),
+        completed: false,
+        dueDate,
+        dueTime: dueDate ? dueTime || undefined : undefined,
+        reminder: dueDate && dueTime ? 'Promemoria 15 min prima' : undefined,
+        listId,
+        priority,
+        recurrence,
+        subtasks: [],
+        attachments,
+      });
+      onClose();
+    } catch (err) {
+      setAttachmentError(
+        err instanceof Error
+          ? err.message
+          : 'Errore durante il salvataggio dell’attività o degli allegati.'
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -201,7 +230,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setDueDate(TODAY_ISO);
+                          updateDueDate(TODAY_ISO);
                           setShowDatePicker(false);
                         }}
                         className="px-2.5 py-1 rounded text-label-md bg-app-surface-container text-app-on-surface hover:bg-app-primary-container cursor-pointer"
@@ -211,7 +240,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setDueDate(addDaysIso(TODAY_ISO, 1));
+                          updateDueDate(addDaysIso(TODAY_ISO, 1));
                           setShowDatePicker(false);
                         }}
                         className="px-2.5 py-1 rounded text-label-md bg-app-surface-container text-app-on-surface hover:bg-app-primary-container cursor-pointer"
@@ -221,7 +250,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setDueDate(null);
+                          updateDueDate(null);
                           setShowDatePicker(false);
                         }}
                         className="px-2.5 py-1 rounded text-label-md bg-app-surface-container text-app-on-surface-variant hover:bg-app-surface-container-high cursor-pointer"
@@ -233,7 +262,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
                       <input
                         type="date"
                         value={dueDate ?? ''}
-                        onChange={(e) => setDueDate(e.target.value || null)}
+                        onChange={(e) => updateDueDate(e.target.value || null)}
                         className="px-2 py-1 rounded border border-app-outline-variant bg-app-surface-container-low text-label-md text-app-on-surface"
                       />
                       <input
@@ -311,7 +340,12 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
             </div>
 
             {/* Recurrence Rule Builder */}
-            <RecurrenceEditor value={recurrence} onChange={setRecurrence} variant="desktop" />
+            <RecurrenceEditor
+              value={recurrence}
+              onChange={setRecurrence}
+              variant="desktop"
+              referenceDate={dueDate}
+            />
 
             {/* Attachments Dropzone & Queued Files */}
             <div className="flex flex-col gap-gutter-md">
@@ -371,11 +405,20 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
                   multiple
                   className="hidden"
                   onChange={(e) => {
-                    handleFiles(e.target.files);
+                    void handleFiles(e.target.files);
                     e.target.value = '';
                   }}
                 />
               </div>
+
+              {attachmentError && (
+                <p
+                  role="alert"
+                  className="px-gutter-md py-gutter-xs rounded border border-app-error/40 bg-app-error-container/20 font-body text-label-md text-app-error"
+                >
+                  {attachmentError}
+                </p>
+              )}
 
               {attachments.length > 0 && (
                 <div className="flex flex-wrap items-center gap-gutter-sm">
@@ -400,6 +443,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
                       <button
                         type="button"
                         aria-label={`Rimuovi ${att.name}`}
+                        disabled={submitting}
                         onClick={() =>
                           setAttachments((prev) => prev.filter((a) => a.id !== att.id))
                         }
@@ -417,16 +461,19 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
           <footer className="px-gutter-xl py-gutter-lg bg-app-surface-container-low border-t border-app-outline-variant flex items-center justify-end gap-gutter-md shrink-0">
             <button
               type="button"
+              disabled={submitting}
               onClick={onClose}
-              className="inline-flex items-center justify-center px-gutter-lg py-gutter-sm rounded bg-app-surface-container-lowest border border-app-outline-variant text-app-on-surface font-label text-label-lg hover:bg-app-surface-container transition-colors cursor-pointer"
+              className="inline-flex items-center justify-center px-gutter-lg py-gutter-sm rounded bg-app-surface-container-lowest border border-app-outline-variant text-app-on-surface font-label text-label-lg hover:bg-app-surface-container transition-colors cursor-pointer disabled:opacity-50"
             >
               Annulla
             </button>
             <button
               type="submit"
-              className="inline-flex items-center justify-center px-gutter-lg py-gutter-sm rounded bg-app-primary text-app-on-primary font-label text-label-lg hover:opacity-90 transition-colors cursor-pointer"
+              disabled={submitting}
+              className="inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-app-primary text-app-on-primary font-label text-label-lg hover:opacity-90 transition-colors cursor-pointer disabled:opacity-60"
             >
-              Aggiungi attività
+              {submitting && <Icon name="sync" size={16} className="animate-spin" />}
+              <span>{submitting ? 'Salvataggio...' : 'Aggiungi attività'}</span>
             </button>
           </footer>
         </form>
