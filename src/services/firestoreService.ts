@@ -40,6 +40,7 @@ import {
   mapFirestoreAttachmentError,
 } from '../utils/attachmentUtils';
 import { sanitizeCollapsedViewsMap } from '../utils/collapsePreferences';
+import { validateListName } from '../utils/listValidation';
 import { getLocalTodayIso } from '../utils/overdueUtils';
 import {
   formatUtcCreatedAtLabel,
@@ -1895,6 +1896,80 @@ export async function createTaskListInFirestore(
     return listId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export function mapListRenameError(error: unknown): string {
+  const rawMessage =
+    error instanceof Error ? error.message : String(error ?? '');
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code ?? '')
+      : '';
+  const lower = `${code} ${rawMessage}`.toLowerCase();
+
+  if (
+    lower.includes('permission-denied') ||
+    lower.includes('permission_denied') ||
+    lower.includes('insufficient permissions')
+  ) {
+    return 'Permessi insufficienti per rinominare questa lista. Verifica di essere autenticato con il tuo account.';
+  }
+  if (
+    lower.includes('not-found') ||
+    lower.includes('no document to update')
+  ) {
+    return 'La lista selezionata non esiste più o è stata rimossa.';
+  }
+  if (
+    lower.includes('unavailable') ||
+    lower.includes('network') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('deadline-exceeded') ||
+    lower.includes('offline')
+  ) {
+    return 'Errore di rete durante il salvataggio. Verifica la connessione e riprova.';
+  }
+  return rawMessage || 'Impossibile rinominare la lista. Riprova.';
+}
+
+export async function renameTaskListInFirestore(
+  uid: string,
+  listId: string,
+  newName: string,
+  existingLists: ReadonlyArray<Pick<TaskList, 'id' | 'name'>>,
+  storeUpdater?: (
+    targetUid: string,
+    targetListId: string,
+    payload: { name: string }
+  ) => Promise<void>
+): Promise<string> {
+  if (!uid || !listId) {
+    throw new Error('Identificativo utente o lista non valido.');
+  }
+
+  const validation = validateListName(newName, existingLists, listId);
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Nome lista non valido.');
+  }
+
+  const sanitizedName = clampStr(
+    validation.sanitizedName,
+    BLUEPRINT_LIMITS.LIST_NAME_MAX
+  );
+
+  try {
+    if (storeUpdater) {
+      await storeUpdater(uid, listId, { name: sanitizedName });
+    } else {
+      await updateDoc(doc(db, 'users', uid, 'lists', listId), {
+        name: sanitizedName,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return sanitizedName;
+  } catch (error) {
+    throw new Error(mapListRenameError(error));
   }
 }
 

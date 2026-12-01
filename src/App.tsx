@@ -13,6 +13,7 @@ import { NotificationSettingsModal } from './components/NotificationSettingsModa
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuickAddDesktopModal } from './components/QuickAddDesktopModal';
 import { QuickAddMobileSheet } from './components/QuickAddMobileSheet';
+import { RenameListModal } from './components/RenameListModal';
 import {
   auth,
   db,
@@ -44,6 +45,7 @@ import {
   mapAttachmentSnapshot,
   reconcilePendingRecurringTaskInFirestore,
   removeAttachmentFromTaskInFirestore,
+  renameTaskListInFirestore,
   rescheduleOverdueTasksInFirestore,
   resetDemoDataInFirestore,
   subscribeLists,
@@ -87,6 +89,10 @@ import {
   setCollapsedStateForView,
   writeLocalCollapsedViews,
 } from './utils/collapsePreferences';
+import {
+  LIST_NAME_MAX_LENGTH,
+  validateListName,
+} from './utils/listValidation';
 import {
   getLocalTodayIso,
   leadTimeToTaskReminderLabel,
@@ -203,6 +209,12 @@ export default function App() {
   const [addingList, setAddingList] = React.useState(false);
   const [newListName, setNewListName] = React.useState('');
   const [newListColor, setNewListColor] = React.useState<ListColorToken>('primary');
+  const [openListMenuKey, setOpenListMenuKey] = React.useState<string | null>(
+    null
+  );
+  const [renamingListId, setRenamingListId] = React.useState<string | null>(
+    null
+  );
 
   // Inline quick add bar state
   const [inlineTitle, setInlineTitle] = React.useState('');
@@ -1135,23 +1147,68 @@ export default function App() {
   const handleAddList = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
-    const trimmed = newListName.trim();
-    if (!trimmed) return;
+    const validation = validateListName(newListName, lists);
+    if (!validation.valid) {
+      showToast(validation.error || 'Nome lista non valido.');
+      return;
+    }
     try {
       const id = await createTaskListInFirestore(
         user.uid,
-        trimmed,
+        validation.sanitizedName,
         newListColor,
         lists.length
       );
       setNewListName('');
       setAddingList(false);
       setDestination({ kind: 'list', id });
-      showToast(`Lista "${trimmed}" creata`);
+      showToast(`Lista "${validation.sanitizedName}" creata`);
     } catch (err) {
       setAsyncError(err instanceof Error ? err : new Error(String(err)));
     }
   };
+
+  const handleRenameList = React.useCallback(
+    async (listId: string, nextName: string) => {
+      if (!user) {
+        throw new Error('Devi effettuare l’accesso per rinominare una lista.');
+      }
+      const sanitized = await renameTaskListInFirestore(
+        user.uid,
+        listId,
+        nextName,
+        lists
+      );
+      setLists((prev) =>
+        prev.map((lst) =>
+          lst.id === listId ? { ...lst, name: sanitized } : lst
+        )
+      );
+      showToast(`Lista rinominata in "${sanitized}"`);
+    },
+    [user, lists, showToast]
+  );
+
+  // Close open list contextual menu on Escape or outside click
+  React.useEffect(() => {
+    if (!openListMenuKey) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenListMenuKey(null);
+      }
+    };
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-list-context-menu]')) return;
+      setOpenListMenuKey(null);
+    };
+    window.addEventListener('keydown', handleKey);
+    window.addEventListener('mousedown', handlePointerDown);
+    return () => {
+      window.removeEventListener('keydown', handleKey);
+      window.removeEventListener('mousedown', handlePointerDown);
+    };
+  }, [openListMenuKey]);
 
   const handleToggleTheme = async () => {
     const nextDark = !darkMode;
@@ -1601,6 +1658,7 @@ export default function App() {
                   <input
                     type="text"
                     autoFocus
+                    maxLength={LIST_NAME_MAX_LENGTH}
                     value={newListName}
                     onChange={(e) => setNewListName(e.target.value)}
                     placeholder="Nome lista..."
@@ -1646,28 +1704,80 @@ export default function App() {
                     destination.kind === 'list' &&
                     destination.id === lst.id;
                   const colorCls = getListColorClasses(lst.color);
+                  const menuKey = `sidebar:${lst.id}`;
+                  const menuOpen = openListMenuKey === menuKey;
                   return (
-                    <button
+                    <div
                       key={lst.id}
-                      type="button"
-                      onClick={() => {
-                        setSearchQuery('');
-                        setDestination({ kind: 'list', id: lst.id });
+                      data-list-context-menu
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setOpenListMenuKey(menuOpen ? null : menuKey);
                       }}
-                      className={`flex items-center justify-between px-gutter-md py-gutter-xs rounded font-body text-body-md transition-colors duration-100 cursor-pointer ${
+                      className={`group relative flex items-center justify-between rounded transition-colors duration-100 ${
                         active
                           ? 'bg-app-primary-container text-app-on-primary-container font-medium'
                           : 'text-app-on-surface hover:bg-app-surface-container'
                       }`}
                     >
-                      <span className="flex items-center gap-gutter-md truncate">
-                        <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${colorCls.dot}`} />
-                        <span className="truncate">{lst.name}</span>
-                      </span>
-                      <span className="font-mono text-mono-sm text-app-on-surface-variant tabular-nums shrink-0">
-                        {counts.byList[lst.id] ?? 0}
-                      </span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setDestination({ kind: 'list', id: lst.id });
+                        }}
+                        className="flex-1 min-w-0 flex items-center justify-between pl-gutter-md pr-1 py-gutter-xs font-body text-body-md text-left cursor-pointer"
+                      >
+                        <span className="flex items-center gap-gutter-md truncate">
+                          <span
+                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${colorCls.dot}`}
+                          />
+                          <span className="truncate">{lst.name}</span>
+                        </span>
+                        <span className="font-mono text-mono-sm text-app-on-surface-variant tabular-nums shrink-0 ml-2">
+                          {counts.byList[lst.id] ?? 0}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-label={`Menu opzioni per ${lst.name}`}
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpen}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpenListMenuKey(menuOpen ? null : menuKey);
+                        }}
+                        className={`mr-1.5 w-6 h-6 rounded inline-flex items-center justify-center shrink-0 transition-opacity cursor-pointer ${
+                          menuOpen
+                            ? 'opacity-100 bg-app-surface-container text-app-on-surface'
+                            : 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-on-surface'
+                        }`}
+                      >
+                        <Icon name="more_horiz" size={16} />
+                      </button>
+
+                      {menuOpen && (
+                        <div
+                          role="menu"
+                          className="absolute right-1 top-full mt-1 z-30 w-44 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col"
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOpenListMenuKey(null);
+                              setRenamingListId(lst.id);
+                            }}
+                            className="px-3 py-2 text-left font-body text-body-md text-app-on-surface hover:bg-app-surface-container flex items-center gap-2 cursor-pointer"
+                          >
+                            <Icon name="edit" size={16} />
+                            <span>Rinomina lista</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
               </nav>
@@ -1769,6 +1879,45 @@ export default function App() {
               <h1 className="font-headline text-headline-lg text-app-on-surface truncate">
                 {currentViewTitle}
               </h1>
+              {!searchQuery.trim() && destination.kind === 'list' && (
+                <div className="relative self-center shrink-0" data-list-context-menu>
+                  <button
+                    type="button"
+                    aria-label={`Opzioni lista ${currentViewTitle}`}
+                    aria-haspopup="menu"
+                    aria-expanded={openListMenuKey === `header:${destination.id}`}
+                    onClick={() =>
+                      setOpenListMenuKey((prev) =>
+                        prev === `header:${destination.id}`
+                          ? null
+                          : `header:${destination.id}`
+                      )
+                    }
+                    className="inline-flex items-center justify-center w-8 h-8 rounded text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-on-surface transition-colors cursor-pointer"
+                  >
+                    <Icon name="more_horiz" size={18} />
+                  </button>
+                  {openListMenuKey === `header:${destination.id}` && (
+                    <div
+                      role="menu"
+                      className="absolute left-0 top-full mt-1 z-30 w-44 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setOpenListMenuKey(null);
+                          setRenamingListId(destination.id);
+                        }}
+                        className="px-3 py-2 text-left font-body text-body-md text-app-on-surface hover:bg-app-surface-container flex items-center gap-2 cursor-pointer"
+                      >
+                        <Icon name="edit" size={16} />
+                        <span>Rinomina lista</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
               <span className="font-label text-label-lg text-app-on-surface-variant tabular-nums whitespace-nowrap shrink-0">
                 {headerDateLabel}
               </span>
@@ -2359,6 +2508,21 @@ export default function App() {
 
             {showMobileMoreMenu && (
               <div className="absolute right-0 top-full mt-1 z-30 w-52 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
+                {mobileTab === 'liste' &&
+                  mobileSelectedListId &&
+                  mobileSelectedListId !== 'inbox' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMobileMoreMenu(false);
+                        setRenamingListId(mobileSelectedListId);
+                      }}
+                      className="px-3 py-2.5 text-left text-body-md text-app-on-surface hover:bg-app-surface-container flex items-center gap-2 border-b border-app-outline-variant/60"
+                    >
+                      <Icon name="edit" size={16} />
+                      <span>Rinomina lista</span>
+                    </button>
+                  )}
                 <button
                   type="button"
                   onClick={() => {
@@ -2728,28 +2892,76 @@ export default function App() {
                     {counts.inbox}
                   </span>
                 </button>
-                {lists.map((lst) => (
-                  <button
-                    key={lst.id}
-                    type="button"
-                    onClick={() => setMobileSelectedListId(lst.id)}
-                    className="p-gutter-lg rounded-md bg-app-surface-container-lowest border border-app-outline-variant flex items-center justify-between text-left"
-                  >
-                    <span className="flex items-center gap-gutter-md">
-                      <span
-                        className={`w-3 h-3 rounded-full ${
-                          getListColorClasses(lst.color).dot
-                        }`}
-                      />
-                      <span className="font-title text-title-md text-app-on-surface">
-                        {lst.name}
-                      </span>
-                    </span>
-                    <span className="font-mono text-mono-sm text-app-on-surface-variant tabular-nums">
-                      {counts.byList[lst.id] ?? 0}
-                    </span>
-                  </button>
-                ))}
+                {lists.map((lst) => {
+                  const menuKey = `mobile:${lst.id}`;
+                  const menuOpen = openListMenuKey === menuKey;
+                  return (
+                    <div
+                      key={lst.id}
+                      data-list-context-menu
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setOpenListMenuKey(menuOpen ? null : menuKey);
+                      }}
+                      className="relative rounded-md bg-app-surface-container-lowest border border-app-outline-variant flex items-center justify-between"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setMobileSelectedListId(lst.id)}
+                        className="flex-1 min-w-0 p-gutter-lg flex items-center justify-between text-left"
+                      >
+                        <span className="flex items-center gap-gutter-md min-w-0">
+                          <span
+                            className={`w-3 h-3 rounded-full shrink-0 ${
+                              getListColorClasses(lst.color).dot
+                            }`}
+                          />
+                          <span className="font-title text-title-md text-app-on-surface truncate">
+                            {lst.name}
+                          </span>
+                        </span>
+                        <span className="font-mono text-mono-sm text-app-on-surface-variant tabular-nums ml-2 shrink-0">
+                          {counts.byList[lst.id] ?? 0}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-label={`Menu opzioni per ${lst.name}`}
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpen}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpenListMenuKey(menuOpen ? null : menuKey);
+                        }}
+                        className="mr-2 w-9 h-9 rounded inline-flex items-center justify-center text-app-on-surface-variant hover:bg-app-surface-container shrink-0"
+                      >
+                        <Icon name="more_vert" size={18} />
+                      </button>
+
+                      {menuOpen && (
+                        <div
+                          role="menu"
+                          className="absolute right-2 top-full mt-1 z-30 w-44 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col"
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOpenListMenuKey(null);
+                              setRenamingListId(lst.id);
+                            }}
+                            className="px-3 py-2.5 text-left font-body text-body-md text-app-on-surface hover:bg-app-surface-container flex items-center gap-2"
+                          >
+                            <Icon name="edit" size={16} />
+                            <span>Rinomina lista</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )
           ) : (
@@ -2901,6 +3113,14 @@ export default function App() {
         pwa={pwa}
         lastPushSyncMessage={lastPushSyncMessage}
         onShowToast={showToast}
+      />
+
+      <RenameListModal
+        open={renamingListId !== null}
+        list={lists.find((l) => l.id === renamingListId) ?? null}
+        existingLists={lists}
+        onClose={() => setRenamingListId(null)}
+        onSave={handleRenameList}
       />
 
       {foregroundPushNotice && (
