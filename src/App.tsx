@@ -9,6 +9,8 @@ import { DesktopTaskRow } from './components/DesktopTaskRow';
 import { Icon } from './components/Icon';
 import { MobileTaskDetail } from './components/MobileTaskDetail';
 import { MobileTaskRow } from './components/MobileTaskRow';
+import { NotificationSettingsModal } from './components/NotificationSettingsModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuickAddDesktopModal } from './components/QuickAddDesktopModal';
 import { QuickAddMobileSheet } from './components/QuickAddMobileSheet';
 import {
@@ -18,6 +20,8 @@ import {
   handleFirestoreError,
   OperationType,
 } from './firebase';
+import { applyAppBadgeCount, useAppBadge } from './hooks/useAppBadge';
+import { usePWAInstall } from './hooks/usePWAInstall';
 import {
   cloneAttachmentForDuplication,
   downloadAttachment,
@@ -36,6 +40,7 @@ import {
   deleteRecurringSeriesInFirestore,
   deleteTaskWithAttachmentsInFirestore,
   ensureUserProvisioned,
+  getDefaultNotificationSettings,
   mapAttachmentSnapshot,
   reconcilePendingRecurringTaskInFirestore,
   removeAttachmentFromTaskInFirestore,
@@ -50,12 +55,25 @@ import {
   updateTaskDetailsInFirestore,
 } from './services/firestoreService';
 import {
+  checkMessagingEnvironmentSupport,
+  cleanupDeviceRegistrationOnSignOut,
+  getBrowserNotificationPermission,
+  getOrCreateStableDeviceId,
+  removeRegisteredDevice,
+  subscribeForegroundPushMessages,
+  subscribeRegisteredDevices,
+  syncDevicePushRegistration,
+} from './services/messagingService';
+import { subscribeServiceWorkerRegistration } from './services/pwaService';
+import {
   Attachment,
   FilterMode,
   ListColorToken,
   MobileTab,
   NavDestination,
+  NotificationSettings,
   RecurrenceRule,
+  RegisteredDevice,
   SortMode,
   Task,
   TaskList,
@@ -69,17 +87,21 @@ import {
   setCollapsedStateForView,
   writeLocalCollapsedViews,
 } from './utils/collapsePreferences';
+import {
+  getLocalTodayIso,
+  leadTimeToTaskReminderLabel,
+} from './utils/overdueUtils';
 import { buildRecurrenceRule } from './utils/recurrenceEngine';
 import {
   addDaysIso,
   buildRecurrenceLabel,
   detectNaturalRecurrence,
   formatDayHeader,
+  formatLocalHeaderDate,
   formatTaskDueDateTime,
   getListColorClasses,
   isOverdue,
   isWithinNext7Days,
-  TODAY_ISO,
 } from './utils/taskHelpers';
 
 const PRIORITY_RANK: Record<Task['priority'], number> = {
@@ -116,7 +138,9 @@ export default function App() {
   const [mobileSelectedListId, setMobileSelectedListId] = React.useState<string | null>(
     null
   );
-  const [mobileCalendarDay, setMobileCalendarDay] = React.useState<string>(TODAY_ISO);
+  const [mobileCalendarDay, setMobileCalendarDay] = React.useState<string>(() =>
+    getLocalTodayIso()
+  );
 
   const [selectedTaskId, setSelectedTaskId] = React.useState<string | null>(
     'task-today-1'
@@ -124,6 +148,46 @@ export default function App() {
   const [mobileDetailTaskId, setMobileDetailTaskId] = React.useState<string | null>(
     null
   );
+
+  const pwa = usePWAInstall();
+  const [showNotificationSettings, setShowNotificationSettings] =
+    React.useState(false);
+  const [notificationSettings, setNotificationSettings] =
+    React.useState<NotificationSettings>(() => getDefaultNotificationSettings());
+  const [notificationPermission, setNotificationPermission] = React.useState<
+    NotificationPermission | 'unsupported'
+  >(() => getBrowserNotificationPermission());
+  const [messagingSupport, setMessagingSupport] = React.useState<{
+    supported: boolean;
+    reason?: string;
+  }>({ supported: true });
+  const [requestingNotificationPerm, setRequestingNotificationPerm] =
+    React.useState(false);
+  const [registeredDevices, setRegisteredDevices] = React.useState<
+    RegisteredDevice[]
+  >([]);
+  const [lastPushSyncMessage, setLastPushSyncMessage] = React.useState<
+    string | null
+  >(null);
+  const [swReadyTick, setSwReadyTick] = React.useState(0);
+  const [pendingDeepLinkTaskId, setPendingDeepLinkTaskId] = React.useState<
+    string | null
+  >(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const qTask = params.get('taskId');
+    if (qTask) return qTask;
+    if (window.location.hash.startsWith('#task=')) {
+      return decodeURIComponent(window.location.hash.slice(6));
+    }
+    return null;
+  });
+  const [foregroundPushNotice, setForegroundPushNotice] = React.useState<{
+    title: string;
+    body: string;
+    taskId?: string;
+  } | null>(null);
+  const currentDeviceId = React.useMemo(() => getOrCreateStableDeviceId(), []);
 
   const [searchQuery, setSearchQuery] = React.useState('');
   const [mobileSearchOpen, setMobileSearchOpen] = React.useState(false);
@@ -187,14 +251,58 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 3000);
   }, []);
 
-  // Sync dark class
+  // Sync dark class & PWA theme-color meta
   React.useEffect(() => {
     if (darkMode) {
       document.documentElement.classList.add('dark');
     } else {
       document.documentElement.classList.remove('dark');
     }
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.setAttribute('content', darkMode ? '#0D0E12' : '#4F5D8C');
+    }
   }, [darkMode]);
+
+  // Check Web Push / Messaging capability & refresh notification permission on focus
+  React.useEffect(() => {
+    let mounted = true;
+    void checkMessagingEnvironmentSupport().then((res) => {
+      if (mounted) setMessagingSupport(res);
+    });
+    const refreshPerm = () => setNotificationPermission(getBrowserNotificationPermission());
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') refreshPerm();
+    };
+    window.addEventListener('focus', refreshPerm);
+    document.addEventListener('visibilitychange', handleVisibility);
+    const unsubSw = subscribeServiceWorkerRegistration((reg) => {
+      if (reg && mounted) setSwReadyTick((t) => t + 1);
+    });
+    return () => {
+      mounted = false;
+      window.removeEventListener('focus', refreshPerm);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      unsubSw();
+    };
+  }, []);
+
+  // Listen to Service Worker notification-click deep links
+  React.useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+      return;
+    }
+    const handleSwMessage = (event: MessageEvent) => {
+      const payload = event.data as { type?: string; taskId?: string } | undefined;
+      if (payload?.type === 'OPEN_TASK_NOTIFICATION') {
+        setPendingDeepLinkTaskId(payload.taskId || '__dashboard__');
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, []);
 
   // Track browser online/offline transitions
   React.useEffect(() => {
@@ -218,12 +326,15 @@ export default function App() {
         setLists([]);
         setAttachmentsByTaskId({});
         setCollapsedViews({});
+        setRegisteredDevices([]);
+        setNotificationSettings(getDefaultNotificationSettings());
         setPendingWriteTaskIds(new Set());
         setOfflinePendingTaskIds([]);
         setDownloadingAttachmentIds({});
         setRemovingAttachmentIds({});
         setAttachmentDownloadErrors({});
         setSyncReady(false);
+        void applyAppBadgeCount(0);
         for (const job of attachmentUploadManager.getJobs()) {
           attachmentUploadManager.clearScope(job.scopeKey, true);
         }
@@ -256,6 +367,7 @@ export default function App() {
     let unsubPrefs: (() => void) | undefined;
     let unsubLists: (() => void) | undefined;
     let unsubTasks: (() => void) | undefined;
+    let unsubDevices: (() => void) | undefined;
 
     (async () => {
       try {
@@ -265,6 +377,9 @@ export default function App() {
         unsubPrefs = subscribePreferences(user.uid, (prefs) => {
           setDarkMode(prefs.theme === 'dark');
           setSortMode(prefs.defaultSort);
+          if (prefs.notificationSettings) {
+            setNotificationSettings(prefs.notificationSettings);
+          }
           setCollapsedViews((prev) => {
             const merged = mergeCollapsedViews(prev, prefs.collapsedCompletedViews);
             writeLocalCollapsedViews(user.uid, merged);
@@ -283,6 +398,9 @@ export default function App() {
             return items.find((t) => !t.completed)?.id ?? items[0]?.id ?? null;
           });
         });
+        unsubDevices = subscribeRegisteredDevices(user.uid, (devs) => {
+          setRegisteredDevices(devs);
+        });
       } catch (err) {
         if (active) {
           setAsyncError(err instanceof Error ? err : new Error(String(err)));
@@ -295,6 +413,7 @@ export default function App() {
       unsubPrefs?.();
       unsubLists?.();
       unsubTasks?.();
+      unsubDevices?.();
     };
   }, [authReady, user]);
 
@@ -433,13 +552,115 @@ export default function App() {
     showToast,
   ]);
 
+  // Real-time overdue badge sync across clock ticks, visibility & Firestore snapshots
+  const { overdueCount, todayIso, now, badgingSupported } = useAppBadge(
+    tasks,
+    Boolean(user && syncReady)
+  );
+  const headerDateLabel = React.useMemo(() => formatLocalHeaderDate(now), [now]);
+  const defaultTaskReminderLabel = React.useMemo(
+    () => leadTimeToTaskReminderLabel(notificationSettings.defaultLeadTime),
+    [notificationSettings.defaultLeadTime]
+  );
+
+  // Sync FCM device token when user is signed in and notifications are granted + enabled
+  React.useEffect(() => {
+    if (!user || !syncReady) return;
+    const shouldRegister =
+      notificationSettings.enabled && notificationPermission === 'granted';
+    let cancelled = false;
+    void syncDevicePushRegistration(user.uid, shouldRegister).then((res) => {
+      if (cancelled) return;
+      if (res.message) {
+        setLastPushSyncMessage(res.message);
+      } else if (res.status === 'registered') {
+        setLastPushSyncMessage(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user,
+    syncReady,
+    notificationSettings.enabled,
+    notificationPermission,
+    swReadyTick,
+  ]);
+
+  // Foreground FCM message listener (shows clean in-app notice without OS duplicate)
+  React.useEffect(() => {
+    if (!user || !notificationSettings.enabled || notificationPermission !== 'granted') {
+      return;
+    }
+    let unsub: (() => void) | undefined;
+    let active = true;
+    void subscribeForegroundPushMessages((msg) => {
+      if (!active) return;
+      setForegroundPushNotice(msg);
+    }).then((fn) => {
+      if (active) unsub = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [user, notificationSettings.enabled, notificationPermission]);
+
+  const openTaskFromDeepLink = React.useCallback(
+    (taskId: string) => {
+      if (!taskId || taskId === '__dashboard__') {
+        setDestination({ kind: 'smart', id: 'oggi' });
+        setMobileTab('oggi');
+        setMobileDetailTaskId(null);
+        return;
+      }
+      const target = tasks.find((t) => t.id === taskId);
+      if (!target) {
+        setDestination({ kind: 'smart', id: 'oggi' });
+        setMobileTab('oggi');
+        setMobileDetailTaskId(null);
+        showToast('L’attività collegata alla notifica non è più disponibile.');
+        return;
+      }
+      setSearchQuery('');
+      setSelectedTaskId(target.id);
+      if (target.listId) {
+        setDestination({ kind: 'list', id: target.listId });
+      } else {
+        setDestination({ kind: 'smart', id: 'oggi' });
+      }
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setMobileDetailTaskId(target.id);
+      }
+    },
+    [tasks, showToast]
+  );
+
+  // Resolve pending notification deep links once tasks are synced
+  React.useEffect(() => {
+    if (!authReady || !user || !syncReady || !pendingDeepLinkTaskId) return;
+    const targetId = pendingDeepLinkTaskId;
+    setPendingDeepLinkTaskId(null);
+    openTaskFromDeepLink(targetId);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('taskId') || url.hash.startsWith('#task=')) {
+        url.searchParams.delete('taskId');
+        if (url.hash.startsWith('#task=')) url.hash = '';
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+    }
+  }, [authReady, user, syncReady, pendingDeepLinkTaskId, openTaskFromDeepLink]);
+
   // Derived counts for sidebar
   const counts = React.useMemo(() => {
     const oggi = tasks.filter(
-      (t) => !t.completed && t.dueDate !== null && t.dueDate <= TODAY_ISO
+      (t) => !t.completed && t.dueDate !== null && t.dueDate <= todayIso
     ).length;
     const prossimi7 = tasks.filter(
-      (t) => !t.completed && (isOverdue(t) || isWithinNext7Days(t.dueDate))
+      (t) => !t.completed && (isOverdue(t, now) || isWithinNext7Days(t.dueDate, todayIso))
     ).length;
     const inbox = tasks.filter((t) => !t.completed && t.listId === null).length;
     const ricorrenti = tasks.filter(
@@ -450,7 +671,7 @@ export default function App() {
       byList[l.id] = tasks.filter((t) => !t.completed && t.listId === l.id).length;
     }
     return { oggi, prossimi7, inbox, ricorrenti, byList };
-  }, [tasks, lists]);
+  }, [tasks, lists, todayIso, now]);
 
   // Auth handlers
   const handleSignIn = async () => {
@@ -472,7 +693,65 @@ export default function App() {
   const handleSignOut = async () => {
     setShowProfileMenu(false);
     setShowMobileMoreMenu(false);
+    setShowNotificationSettings(false);
+    if (user) {
+      await cleanupDeviceRegistrationOnSignOut(user.uid);
+    }
+    await applyAppBadgeCount(0);
     await signOut(auth);
+  };
+
+  const handleUpdateNotificationSettings = async (
+    next: NotificationSettings
+  ) => {
+    setNotificationSettings(next);
+    if (!user) return;
+    try {
+      await updatePreferencesInFirestore(user.uid, {
+        notificationSettings: next,
+        defaultReminder: leadTimeToTaskReminderLabel(next.defaultLeadTime),
+      });
+    } catch (err) {
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleRequestEnableNotifications = async () => {
+    if (!('Notification' in window)) {
+      setNotificationPermission('unsupported');
+      return;
+    }
+    setRequestingNotificationPerm(true);
+    try {
+      const result = await Notification.requestPermission();
+      setNotificationPermission(result);
+      if (result === 'granted') {
+        const next: NotificationSettings = {
+          ...notificationSettings,
+          enabled: true,
+        };
+        await handleUpdateNotificationSettings(next);
+        if (user) {
+          const regResult = await syncDevicePushRegistration(user.uid, true);
+          if (regResult.status === 'registered') {
+            showToast('Notifiche push attivate su questo dispositivo');
+          } else if (regResult.message) {
+            setLastPushSyncMessage(regResult.message);
+            showToast('Permesso notifiche concesso');
+          }
+        }
+      } else if (result === 'denied') {
+        showToast('Permesso notifiche negato dal browser');
+      }
+    } finally {
+      setRequestingNotificationPerm(false);
+    }
+  };
+
+  const handleRemoveRegisteredDevice = async (deviceId: string) => {
+    if (!user) return;
+    await removeRegisteredDevice(user.uid, deviceId);
+    showToast('Dispositivo rimosso dalle notifiche');
   };
 
   // CRUD handlers backed by Firestore & Firebase Storage
@@ -744,7 +1023,7 @@ export default function App() {
 
   const handleRescheduleOverdueToToday = async () => {
     if (!user) return;
-    const overdueIds = tasks.filter((t) => isOverdue(t)).map((t) => t.id);
+    const overdueIds = tasks.filter((t) => isOverdue(t, now)).map((t) => t.id);
     try {
       await rescheduleOverdueTasksInFirestore(user.uid, overdueIds);
       showToast('Attività scadute riprogrammate a oggi');
@@ -762,7 +1041,7 @@ export default function App() {
     const defaultDueDate =
       destination.kind === 'smart' && destination.id === 'inbox'
         ? null
-        : TODAY_ISO;
+        : todayIso;
     const defaultListId =
       destination.kind === 'list' ? destination.id : null;
 
@@ -1003,15 +1282,15 @@ export default function App() {
 
   // Task collections for Oggi view (shared by Desktop Oggi & Mobile Oggi)
   const overdueTasks = React.useMemo(
-    () => applyFilterAndSort(tasks.filter((t) => isOverdue(t))),
-    [tasks, applyFilterAndSort]
+    () => applyFilterAndSort(tasks.filter((t) => isOverdue(t, now))),
+    [tasks, applyFilterAndSort, now]
   );
   const todayActiveTasks = React.useMemo(
     () =>
       applyFilterAndSort(
-        tasks.filter((t) => !t.completed && t.dueDate === TODAY_ISO)
+        tasks.filter((t) => !t.completed && !isOverdue(t, now) && t.dueDate === todayIso)
       ),
-    [tasks, applyFilterAndSort]
+    [tasks, applyFilterAndSort, todayIso, now]
   );
   const todayCompletedTasks = React.useMemo(
     () =>
@@ -1019,10 +1298,10 @@ export default function App() {
         tasks.filter(
           (t) =>
             t.completed &&
-            (t.completedAt === TODAY_ISO || t.dueDate === TODAY_ISO)
+            (t.completedAt === todayIso || t.dueDate === todayIso)
         )
       ),
-    [tasks, applyFilterAndSort]
+    [tasks, applyFilterAndSort, todayIso]
   );
 
   // Summary metrics for Mobile Oggi bar
@@ -1042,14 +1321,14 @@ export default function App() {
       tasks.filter(
         (t) =>
           !t.completed &&
-          (isOverdue(t) || (t.dueDate === TODAY_ISO && Boolean(t.reminder)))
+          (isOverdue(t, now) || (t.dueDate === todayIso && Boolean(t.reminder)))
       ),
-    [tasks]
+    [tasks, now, todayIso]
   );
 
   const next7Days = React.useMemo(
-    () => Array.from({ length: 7 }, (_, i) => addDaysIso(TODAY_ISO, i)),
-    []
+    () => Array.from({ length: 7 }, (_, i) => addDaysIso(todayIso, i)),
+    [todayIso]
   );
 
   const mobileHeaderTitle = React.useMemo(() => {
@@ -1149,8 +1428,17 @@ export default function App() {
                 className="relative inline-flex items-center justify-center w-9 h-9 rounded text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-on-surface transition-colors cursor-pointer"
               >
                 <Icon name="notifications" size={18} />
-                {notificationTasks.length > 0 && (
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-app-error" />
+                {overdueCount > 0 ? (
+                  <span
+                    aria-label={`${overdueCount} attività scadute`}
+                    className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-app-error text-app-on-error font-mono text-[10px] flex items-center justify-center tabular-nums"
+                  >
+                    {overdueCount > 99 ? '99+' : overdueCount}
+                  </span>
+                ) : (
+                  notificationTasks.length > 0 && (
+                    <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-app-primary" />
+                  )
                 )}
               </button>
 
@@ -1173,7 +1461,7 @@ export default function App() {
                       Nessun promemoria attivo.
                     </p>
                   ) : (
-                    <div className="flex flex-col divide-y divide-app-outline-variant/50">
+                    <div className="flex flex-col divide-y divide-app-outline-variant/50 max-h-60 overflow-y-auto">
                       {notificationTasks.map((nt) => {
                         const dueLabel = formatTaskDueDateTime(nt.dueDate, nt.dueTime);
                         return (
@@ -1190,7 +1478,7 @@ export default function App() {
                               {nt.title}
                             </p>
                             <p className="font-label text-label-md text-app-error tabular-nums truncate">
-                              {isOverdue(nt)
+                              {isOverdue(nt, now)
                                 ? dueLabel
                                   ? `Scaduta · ${dueLabel}`
                                   : 'Scaduta'
@@ -1201,6 +1489,17 @@ export default function App() {
                       })}
                     </div>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowNotifications(false);
+                      setShowNotificationSettings(true);
+                    }}
+                    className="pt-2 border-t border-app-outline-variant text-left font-label text-label-md text-app-primary hover:underline flex items-center justify-between cursor-pointer"
+                  >
+                    <span>Impostazioni notifiche</span>
+                    <Icon name="tune" size={15} />
+                  </button>
                 </div>
               )}
             </div>
@@ -1375,68 +1674,90 @@ export default function App() {
             </div>
           </div>
 
-          {/* Profile footer */}
-          <div className="pt-gutter-md border-t border-app-outline-variant relative">
-            <button
-              type="button"
-              onClick={() => setShowProfileMenu((p) => !p)}
-              className="w-full flex items-center gap-gutter-md text-left hover:bg-app-surface-container rounded p-1.5 -m-1.5 transition-colors cursor-pointer"
-            >
-              {user.photoURL ? (
-                <img
-                  src={user.photoURL}
-                  alt={userDisplayName}
-                  referrerPolicy="no-referrer"
-                  className="w-8 h-8 rounded-full object-cover shrink-0"
+          {/* Profile & PWA Install footer */}
+          <div className="flex flex-col gap-gutter-md">
+            <PWAInstallButton
+              pwa={pwa}
+              variant="sidebar"
+              onInstalledToast={showToast}
+            />
+            <div className="pt-gutter-md border-t border-app-outline-variant relative">
+              <button
+                type="button"
+                onClick={() => setShowProfileMenu((p) => !p)}
+                className="w-full flex items-center gap-gutter-md text-left hover:bg-app-surface-container rounded p-1.5 -m-1.5 transition-colors cursor-pointer"
+              >
+                {user.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt={userDisplayName}
+                    referrerPolicy="no-referrer"
+                    className="w-8 h-8 rounded-full object-cover shrink-0"
+                  />
+                ) : (
+                  <div className="w-8 h-8 rounded-full bg-app-secondary-container text-app-on-secondary-container flex items-center justify-center font-title text-label-lg shrink-0">
+                    {userInitial}
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <p className="font-title text-label-lg text-app-on-surface truncate">
+                    {userDisplayName}
+                  </p>
+                  <p className="font-label text-label-md text-app-on-surface-variant truncate">
+                    {!isOnline
+                      ? 'Offline (cache locale)'
+                      : syncReady
+                      ? 'Sincronizzato'
+                      : 'Sincronizzazione...'}
+                  </p>
+                </div>
+                <Icon
+                  name="unfold_more"
+                  size={16}
+                  className="text-app-on-surface-variant"
                 />
-              ) : (
-                <div className="w-8 h-8 rounded-full bg-app-secondary-container text-app-on-secondary-container flex items-center justify-center font-title text-label-lg shrink-0">
-                  {userInitial}
+              </button>
+
+              {showProfileMenu && (
+                <div className="absolute bottom-full left-0 right-0 mb-2 z-30 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowProfileMenu(false);
+                      setShowNotificationSettings(true);
+                    }}
+                    className="px-3 py-2 text-left text-body-md text-app-on-surface hover:bg-app-surface-container flex items-center gap-2 cursor-pointer"
+                  >
+                    <Icon name="notifications_active" size={16} />
+                    <span>Notifiche e PWA</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleTheme}
+                    className="px-3 py-2 text-left text-body-md text-app-on-surface hover:bg-app-surface-container flex items-center gap-2 cursor-pointer"
+                  >
+                    <Icon name={darkMode ? 'light_mode' : 'dark_mode'} size={16} />
+                    <span>{darkMode ? 'Tema chiaro' : 'Tema scuro'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetDemo}
+                    className="px-3 py-2 text-left text-body-md text-app-on-surface-variant hover:bg-app-surface-container flex items-center gap-2 cursor-pointer"
+                  >
+                    <Icon name="restart_alt" size={16} />
+                    <span>Ripristina dati demo</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    className="px-3 py-2 text-left text-body-md text-app-error hover:bg-app-surface-container flex items-center gap-2 cursor-pointer border-t border-app-outline-variant/60"
+                  >
+                    <Icon name="logout" size={16} />
+                    <span>Esci</span>
+                  </button>
                 </div>
               )}
-              <div className="min-w-0 flex-1">
-                <p className="font-title text-label-lg text-app-on-surface truncate">
-                  {userDisplayName}
-                </p>
-                <p className="font-label text-label-md text-app-on-surface-variant truncate">
-                  {syncReady ? 'Sincronizzato' : 'Sincronizzazione...'}
-                </p>
-              </div>
-              <Icon
-                name="unfold_more"
-                size={16}
-                className="text-app-on-surface-variant"
-              />
-            </button>
-
-            {showProfileMenu && (
-              <div className="absolute bottom-full left-0 right-0 mb-2 z-30 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
-                <button
-                  type="button"
-                  onClick={handleToggleTheme}
-                  className="px-3 py-2 text-left text-body-md text-app-on-surface hover:bg-app-surface-container flex items-center gap-2 cursor-pointer"
-                >
-                  <Icon name={darkMode ? 'light_mode' : 'dark_mode'} size={16} />
-                  <span>{darkMode ? 'Tema chiaro' : 'Tema scuro'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleResetDemo}
-                  className="px-3 py-2 text-left text-body-md text-app-on-surface-variant hover:bg-app-surface-container flex items-center gap-2 cursor-pointer"
-                >
-                  <Icon name="restart_alt" size={16} />
-                  <span>Ripristina dati demo</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  className="px-3 py-2 text-left text-body-md text-app-error hover:bg-app-surface-container flex items-center gap-2 cursor-pointer border-t border-app-outline-variant/60"
-                >
-                  <Icon name="logout" size={16} />
-                  <span>Esci</span>
-                </button>
-              </div>
-            )}
+            </div>
           </div>
         </aside>
 
@@ -1449,8 +1770,13 @@ export default function App() {
                 {currentViewTitle}
               </h1>
               <span className="font-label text-label-lg text-app-on-surface-variant tabular-nums whitespace-nowrap shrink-0">
-                Mar 1 Dic
+                {headerDateLabel}
               </span>
+              {!isOnline && (
+                <span className="px-2 py-0.5 rounded bg-app-warning-container text-app-on-warning-container font-label text-label-md whitespace-nowrap shrink-0">
+                  Offline
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-gutter-sm shrink-0 relative">
               <button
@@ -1701,6 +2027,7 @@ export default function App() {
                 tasks={applyFilterAndSort(tasks)}
                 listLookup={listLookup}
                 selectedTaskId={selectedTaskId}
+                now={now}
                 onSelect={setSelectedTaskId}
                 onToggleComplete={handleToggleComplete}
                 completedCollapsed={isViewCollapsed('desktop', 'search')}
@@ -1733,6 +2060,7 @@ export default function App() {
                           list={listLookup(t.listId)}
                           selected={selectedTaskId === t.id}
                           variant="overdue"
+                          now={now}
                           onSelect={() => setSelectedTaskId(t.id)}
                           onToggleComplete={() => handleToggleComplete(t.id)}
                         />
@@ -1760,6 +2088,7 @@ export default function App() {
                           task={t}
                           list={listLookup(t.listId)}
                           selected={selectedTaskId === t.id}
+                          now={now}
                           onSelect={() => setSelectedTaskId(t.id)}
                           onToggleComplete={() => handleToggleComplete(t.id)}
                         />
@@ -1805,6 +2134,7 @@ export default function App() {
                           list={listLookup(t.listId)}
                           selected={selectedTaskId === t.id}
                           variant="overdue"
+                          now={now}
                           onSelect={() => setSelectedTaskId(t.id)}
                           onToggleComplete={() => handleToggleComplete(t.id)}
                         />
@@ -1820,9 +2150,9 @@ export default function App() {
                   return (
                     <section key={dayIso} className="flex flex-col gap-gutter-sm">
                       <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
-                        {dayIso === TODAY_ISO
+                        {dayIso === todayIso
                           ? `Oggi · ${formatDayHeader(dayIso)}`
-                          : dayIso === addDaysIso(TODAY_ISO, 1)
+                          : dayIso === addDaysIso(todayIso, 1)
                           ? `Domani · ${formatDayHeader(dayIso)}`
                           : formatDayHeader(dayIso)}{' '}
                         ({dayTasks.length})
@@ -1834,6 +2164,7 @@ export default function App() {
                             task={t}
                             list={listLookup(t.listId)}
                             selected={selectedTaskId === t.id}
+                            now={now}
                             onSelect={() => setSelectedTaskId(t.id)}
                             onToggleComplete={() => handleToggleComplete(t.id)}
                           />
@@ -1847,7 +2178,8 @@ export default function App() {
                     tasks.filter(
                       (t) =>
                         t.completed &&
-                        (isWithinNext7Days(t.dueDate) || t.completedAt === TODAY_ISO)
+                        (isWithinNext7Days(t.dueDate, todayIso) ||
+                          t.completedAt === todayIso)
                     )
                   )}
                   collapsed={isViewCollapsed('desktop', 'prossimi-7')}
@@ -1872,6 +2204,7 @@ export default function App() {
                 )}
                 listLookup={listLookup}
                 selectedTaskId={selectedTaskId}
+                now={now}
                 onSelect={setSelectedTaskId}
                 onToggleComplete={handleToggleComplete}
                 onAddClick={() => setDesktopModalOpen(true)}
@@ -1892,6 +2225,7 @@ export default function App() {
                 )}
                 listLookup={listLookup}
                 selectedTaskId={selectedTaskId}
+                now={now}
                 onSelect={setSelectedTaskId}
                 onToggleComplete={handleToggleComplete}
                 onAddClick={() => setDesktopModalOpen(true)}
@@ -1922,6 +2256,7 @@ export default function App() {
                 )}
                 listLookup={listLookup}
                 selectedTaskId={selectedTaskId}
+                now={now}
                 onSelect={setSelectedTaskId}
                 onToggleComplete={handleToggleComplete}
                 onAddClick={() => setDesktopModalOpen(true)}
@@ -1975,11 +2310,32 @@ export default function App() {
               {mobileHeaderTitle}
             </h1>
             <span className="font-label text-label-md text-app-on-surface-variant tabular-nums whitespace-nowrap">
-              Mar 1 Dic
+              {headerDateLabel}
             </span>
+            {overdueCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-app-error text-app-on-error font-mono text-[11px] tabular-nums shrink-0">
+                {overdueCount}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-gutter-xs relative">
+            <PWAInstallButton
+              pwa={pwa}
+              variant="compact"
+              onInstalledToast={showToast}
+            />
+            <button
+              type="button"
+              aria-label="Notifiche"
+              onClick={() => setShowNotificationSettings(true)}
+              className="relative inline-flex items-center justify-center w-10 h-10 rounded text-app-on-surface-variant hover:bg-app-surface-container"
+            >
+              <Icon name="notifications" size={20} />
+              {overdueCount > 0 && (
+                <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-app-error" />
+              )}
+            </button>
             <button
               type="button"
               aria-label="Cerca"
@@ -2002,7 +2358,18 @@ export default function App() {
             </button>
 
             {showMobileMoreMenu && (
-              <div className="absolute right-0 top-full mt-1 z-30 w-48 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
+              <div className="absolute right-0 top-full mt-1 z-30 w-52 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileMoreMenu(false);
+                    setShowNotificationSettings(true);
+                  }}
+                  className="px-3 py-2.5 text-left text-body-md text-app-on-surface hover:bg-app-surface-container flex items-center gap-2"
+                >
+                  <Icon name="notifications_active" size={16} />
+                  <span>Notifiche e PWA</span>
+                </button>
                 <button
                   type="button"
                   onClick={handleToggleTheme}
@@ -2031,6 +2398,11 @@ export default function App() {
             )}
           </div>
         </header>
+        {!isOnline && (
+          <div className="px-page-margin py-1.5 bg-app-warning-container text-app-on-warning-container font-label text-label-md text-center">
+            Modalità offline attiva — modifiche sincronizzate al ripristino della rete
+          </div>
+        )}
 
         {mobileSearchOpen && (
           <div className="px-page-margin py-gutter-sm bg-app-surface-container-lowest border-b border-app-outline-variant">
@@ -2084,6 +2456,7 @@ export default function App() {
                             key={t.id}
                             task={t}
                             list={listLookup(t.listId)}
+                            now={now}
                             onOpen={() => setMobileDetailTaskId(t.id)}
                             onToggleComplete={() => handleToggleComplete(t.id)}
                           />
@@ -2140,6 +2513,7 @@ export default function App() {
                         key={t.id}
                         task={t}
                         list={listLookup(t.listId)}
+                        now={now}
                         onOpen={() => setMobileDetailTaskId(t.id)}
                         onToggleComplete={() => handleToggleComplete(t.id)}
                       />
@@ -2167,6 +2541,7 @@ export default function App() {
                         task={t}
                         list={listLookup(t.listId)}
                         isFirstHighlight={index === 0}
+                        now={now}
                         onOpen={() => setMobileDetailTaskId(t.id)}
                         onToggleComplete={() => handleToggleComplete(t.id)}
                       />
@@ -2246,6 +2621,7 @@ export default function App() {
                               key={t.id}
                               task={t}
                               list={listLookup(t.listId)}
+                              now={now}
                               onOpen={() => setMobileDetailTaskId(t.id)}
                               onToggleComplete={() => handleToggleComplete(t.id)}
                             />
@@ -2306,6 +2682,7 @@ export default function App() {
                               key={t.id}
                               task={t}
                               list={listLookup(t.listId)}
+                              now={now}
                               onOpen={() => setMobileDetailTaskId(t.id)}
                               onToggleComplete={() => handleToggleComplete(t.id)}
                             />
@@ -2402,6 +2779,7 @@ export default function App() {
                             key={t.id}
                             task={t}
                             list={listLookup(t.listId)}
+                            now={now}
                             onOpen={() => setMobileDetailTaskId(t.id)}
                             onToggleComplete={() => handleToggleComplete(t.id)}
                           />
@@ -2481,8 +2859,11 @@ export default function App() {
         lists={lists}
         defaultListId={destination.kind === 'list' ? destination.id : 'personale'}
         defaultDueDate={
-          destination.kind === 'smart' && destination.id === 'inbox' ? null : TODAY_ISO
+          destination.kind === 'smart' && destination.id === 'inbox'
+            ? null
+            : todayIso
         }
+        defaultReminder={defaultTaskReminderLabel}
         onClose={() => setDesktopModalOpen(false)}
         onCreateTask={handleCreateTask}
       />
@@ -2496,11 +2877,70 @@ export default function App() {
             : 'lavoro'
         }
         defaultDueDate={
-          mobileTab === 'calendario' ? mobileCalendarDay : TODAY_ISO
+          mobileTab === 'calendario' ? mobileCalendarDay : todayIso
         }
+        defaultReminder={defaultTaskReminderLabel}
         onClose={() => setMobileSheetOpen(false)}
         onCreateTask={handleCreateTask}
       />
+
+      <NotificationSettingsModal
+        open={showNotificationSettings}
+        onClose={() => setShowNotificationSettings(false)}
+        settings={notificationSettings}
+        onUpdateSettings={handleUpdateNotificationSettings}
+        permission={notificationPermission}
+        messagingSupport={messagingSupport}
+        requestingPermission={requestingNotificationPerm}
+        onRequestEnableNotifications={handleRequestEnableNotifications}
+        devices={registeredDevices}
+        currentDeviceId={currentDeviceId}
+        onRemoveDevice={handleRemoveRegisteredDevice}
+        overdueCount={overdueCount}
+        badgingSupported={badgingSupported}
+        pwa={pwa}
+        lastPushSyncMessage={lastPushSyncMessage}
+        onShowToast={showToast}
+      />
+
+      {foregroundPushNotice && (
+        <div
+          role="alert"
+          className="fixed top-4 right-4 z-50 max-w-sm p-gutter-md rounded-md bg-app-surface-container-lowest border border-app-primary/40 shadow-lg flex items-start gap-gutter-md"
+        >
+          <Icon name="notifications_active" size={20} className="text-app-primary mt-0.5" />
+          <div className="min-w-0 flex-1">
+            <p className="font-title text-label-lg text-app-on-surface truncate">
+              {foregroundPushNotice.title}
+            </p>
+            <p className="font-body text-label-md text-app-on-surface-variant">
+              {foregroundPushNotice.body}
+            </p>
+            <div className="mt-2 flex items-center gap-2">
+              {foregroundPushNotice.taskId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const tid = foregroundPushNotice.taskId!;
+                    setForegroundPushNotice(null);
+                    openTaskFromDeepLink(tid);
+                  }}
+                  className="px-2.5 py-1 rounded bg-app-primary text-app-on-primary font-label text-label-md cursor-pointer"
+                >
+                  Apri attività
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setForegroundPushNotice(null)}
+                className="px-2 py-1 rounded text-label-md text-app-on-surface-variant hover:bg-app-surface-container cursor-pointer"
+              >
+                Chiudi
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toastMessage && (
         <div
@@ -2542,6 +2982,7 @@ interface DesktopFilteredTaskViewProps {
   completedTasks: Task[];
   listLookup: (id: string | null) => TaskList | null;
   selectedTaskId: string | null;
+  now: Date;
   onSelect: (id: string) => void;
   onToggleComplete: (id: string) => void;
   onAddClick: () => void;
@@ -2556,6 +2997,7 @@ const DesktopFilteredTaskView: React.FC<DesktopFilteredTaskViewProps> = ({
   completedTasks,
   listLookup,
   selectedTaskId,
+  now,
   onSelect,
   onToggleComplete,
   onAddClick,
@@ -2583,6 +3025,7 @@ const DesktopFilteredTaskView: React.FC<DesktopFilteredTaskViewProps> = ({
               task={t}
               list={listLookup(t.listId)}
               selected={selectedTaskId === t.id}
+              now={now}
               onSelect={() => onSelect(t.id)}
               onToggleComplete={() => onToggleComplete(t.id)}
             />
@@ -2609,6 +3052,7 @@ interface DesktopSearchResultsProps {
   tasks: Task[];
   listLookup: (id: string | null) => TaskList | null;
   selectedTaskId: string | null;
+  now: Date;
   onSelect: (id: string) => void;
   onToggleComplete: (id: string) => void;
   completedCollapsed: boolean;
@@ -2619,6 +3063,7 @@ const DesktopSearchResults: React.FC<DesktopSearchResultsProps> = ({
   tasks,
   listLookup,
   selectedTaskId,
+  now,
   onSelect,
   onToggleComplete,
   completedCollapsed,
@@ -2647,6 +3092,7 @@ const DesktopSearchResults: React.FC<DesktopSearchResultsProps> = ({
                 task={t}
                 list={listLookup(t.listId)}
                 selected={selectedTaskId === t.id}
+                now={now}
                 onSelect={() => onSelect(t.id)}
                 onToggleComplete={() => onToggleComplete(t.id)}
               />

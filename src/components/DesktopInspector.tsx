@@ -10,9 +10,10 @@ import {
   cyclePriority,
   formatTaskScheduleLine,
   getListColorClasses,
+  getLocalTodayIso,
   getPriorityMeta,
-  TODAY_ISO,
 } from '../utils/taskHelpers';
+import { LEAD_TIME_OPTIONS } from '../utils/overdueUtils';
 import { refreshRecurrencePreview } from '../utils/recurrenceEngine';
 import { AttachmentCard } from './AttachmentCard';
 import { AttachmentUploadStatusList } from './AttachmentUploadStatusList';
@@ -401,32 +402,51 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
           </div>
 
           {editingSchedule && (
-            <div className="pt-gutter-sm border-t border-app-outline-variant grid grid-cols-2 gap-2">
-              <input
-                type="date"
-                value={task.dueDate ?? ''}
-                onChange={(e) => {
-                  const nextDue = e.target.value || null;
-                  onUpdateTask(task.id, {
-                    dueDate: nextDue,
-                    ...(task.recurrence.type !== 'none'
-                      ? { recurrence: refreshRecurrencePreview(task.recurrence, nextDue) }
-                      : {}),
-                  });
-                }}
-                className="px-2 py-1 rounded border border-app-outline-variant bg-app-surface-container-lowest text-label-md text-app-on-surface"
-              />
-              <input
-                type="time"
-                value={task.dueTime ?? ''}
+            <div className="pt-gutter-sm border-t border-app-outline-variant flex flex-col gap-2">
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="date"
+                  value={task.dueDate ?? ''}
+                  onChange={(e) => {
+                    const nextDue = e.target.value || null;
+                    onUpdateTask(task.id, {
+                      dueDate: nextDue,
+                      ...(task.recurrence.type !== 'none'
+                        ? { recurrence: refreshRecurrencePreview(task.recurrence, nextDue) }
+                        : {}),
+                    });
+                  }}
+                  className="px-2 py-1 rounded border border-app-outline-variant bg-app-surface-container-lowest text-label-md text-app-on-surface"
+                />
+                <input
+                  type="time"
+                  value={task.dueTime ?? ''}
+                  onChange={(e) =>
+                    onUpdateTask(task.id, {
+                      dueTime: e.target.value || undefined,
+                      dueDate: task.dueDate ?? getLocalTodayIso(),
+                    })
+                  }
+                  className="px-2 py-1 rounded border border-app-outline-variant bg-app-surface-container-lowest text-label-md text-app-on-surface tabular-nums"
+                />
+              </div>
+              <select
+                aria-label="Promemoria attività"
+                value={task.reminder ?? ''}
                 onChange={(e) =>
                   onUpdateTask(task.id, {
-                    dueTime: e.target.value || undefined,
-                    dueDate: task.dueDate ?? TODAY_ISO,
+                    reminder: e.target.value || undefined,
                   })
                 }
-                className="px-2 py-1 rounded border border-app-outline-variant bg-app-surface-container-lowest text-label-md text-app-on-surface tabular-nums"
-              />
+                className="px-2 py-1.5 rounded border border-app-outline-variant bg-app-surface-container-lowest text-label-md text-app-on-surface"
+              >
+                <option value="">Nessun promemoria</option>
+                {LEAD_TIME_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.taskReminderLabel}>
+                    {opt.taskReminderLabel}
+                  </option>
+                ))}
+              </select>
             </div>
           )}
 

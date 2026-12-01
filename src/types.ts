@@ -91,6 +91,7 @@ export interface Task {
   notes: string;
   completed: boolean;
   completedAt?: string;
+  deleted?: boolean;
   /** ISO YYYY-MM-DD or null if in Inbox without date */
   dueDate: string | null;
   /** HH:mm */
@@ -110,12 +111,41 @@ export interface Task {
   nextOccurrenceId?: string | null;
 }
 
+export type NotificationLeadTime = 'at_due' | '5m' | '15m' | '30m' | '1h' | '1d';
+
+export interface NotificationSettings {
+  enabled: boolean;
+  dueSoonEnabled: boolean;
+  overdueEnabled: boolean;
+  customRemindersEnabled: boolean;
+  defaultLeadTime: NotificationLeadTime;
+  timezone: string;
+}
+
+export type DevicePlatform = 'desktop' | 'android' | 'ios' | 'other';
+
+export interface RegisteredDevice {
+  id: string;
+  uid: string;
+  token: string;
+  platform: DevicePlatform;
+  browser: string;
+  deviceLabel: string;
+  standalone: boolean;
+  permission: NotificationPermission | 'unsupported';
+  notificationsEnabled: boolean;
+  timezone: string;
+  updatedAt?: string;
+  lastSeenAt?: string;
+}
+
 export interface UserPreferences {
   theme: 'light' | 'dark';
   defaultReminder: string;
   defaultSort: SortMode;
   seeded: boolean;
   collapsedCompletedViews?: Record<string, boolean>;
+  notificationSettings?: NotificationSettings;
 }
 
 export type SortMode = 'manual' | 'time' | 'priority' | 'title';

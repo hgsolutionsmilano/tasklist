@@ -12,8 +12,8 @@ import {
   cyclePriority,
   formatTaskScheduleLine,
   getListColorClasses,
+  getLocalTodayIso,
   getPriorityMeta,
-  TODAY_ISO,
 } from '../utils/taskHelpers';
 import { refreshRecurrencePreview } from '../utils/recurrenceEngine';
 import { AttachmentError } from '../utils/attachmentUtils';
@@ -26,6 +26,7 @@ interface QuickAddMobileSheetProps {
   lists: TaskList[];
   defaultListId: string | null;
   defaultDueDate: string | null;
+  defaultReminder?: string;
   onClose: () => void;
   onCreateTask: (
     task: Omit<Task, 'id' | 'createdAtLabel'>,
@@ -38,12 +39,15 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
   lists,
   defaultListId,
   defaultDueDate,
+  defaultReminder = 'Promemoria 15 min prima',
   onClose,
   onCreateTask,
 }) => {
   const [title, setTitle] = React.useState('');
   const [notes, setNotes] = React.useState('');
-  const [dueDate, setDueDate] = React.useState<string | null>(defaultDueDate ?? TODAY_ISO);
+  const [dueDate, setDueDate] = React.useState<string | null>(
+    defaultDueDate === null ? null : defaultDueDate ?? getLocalTodayIso()
+  );
   const [dueTime, setDueTime] = React.useState<string>('17:00');
   const [listId, setListId] = React.useState<string | null>(defaultListId ?? 'lavoro');
   const [priority, setPriority] = React.useState<Priority>('medium');
@@ -73,7 +77,9 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
     if (open) {
       setTitle('');
       setNotes('');
-      setDueDate(defaultDueDate ?? TODAY_ISO);
+      setDueDate(
+        defaultDueDate === null ? null : defaultDueDate ?? getLocalTodayIso()
+      );
       setDueTime('17:00');
       setListId(defaultListId ?? 'lavoro');
       setPriority('medium');
@@ -168,7 +174,7 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
           completed: false,
           dueDate,
           dueTime: dueDate ? dueTime || undefined : undefined,
-          reminder: dueDate && dueTime ? 'Promemoria 15 min prima' : undefined,
+          reminder: dueDate && dueTime ? defaultReminder : undefined,
           listId,
           priority,
           recurrence,
@@ -296,14 +302,14 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
               <div className="p-gutter-sm rounded-md bg-app-surface-container-low border border-app-outline-variant flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => updateDueDate(TODAY_ISO)}
+                  onClick={() => updateDueDate(getLocalTodayIso())}
                   className="px-2.5 py-1 rounded text-label-md bg-app-surface-container-lowest border border-app-outline-variant text-app-on-surface"
                 >
                   Oggi
                 </button>
                 <button
                   type="button"
-                  onClick={() => updateDueDate(addDaysIso(TODAY_ISO, 1))}
+                  onClick={() => updateDueDate(addDaysIso(getLocalTodayIso(), 1))}
                   className="px-2.5 py-1 rounded text-label-md bg-app-surface-container-lowest border border-app-outline-variant text-app-on-surface"
                 >
                   Domani

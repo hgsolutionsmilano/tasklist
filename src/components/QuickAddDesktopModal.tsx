@@ -12,8 +12,8 @@ import {
   cyclePriority,
   formatTaskScheduleLine,
   getListColorClasses,
+  getLocalTodayIso,
   getPriorityMeta,
-  TODAY_ISO,
 } from '../utils/taskHelpers';
 import { refreshRecurrencePreview } from '../utils/recurrenceEngine';
 import { AttachmentError } from '../utils/attachmentUtils';
@@ -26,6 +26,7 @@ interface QuickAddDesktopModalProps {
   lists: TaskList[];
   defaultListId: string | null;
   defaultDueDate: string | null;
+  defaultReminder?: string;
   onClose: () => void;
   onCreateTask: (
     task: Omit<Task, 'id' | 'createdAtLabel'>,
@@ -38,12 +39,15 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
   lists,
   defaultListId,
   defaultDueDate,
+  defaultReminder = 'Promemoria 15 min prima',
   onClose,
   onCreateTask,
 }) => {
   const [title, setTitle] = React.useState('');
   const [notes, setNotes] = React.useState('');
-  const [dueDate, setDueDate] = React.useState<string | null>(defaultDueDate ?? TODAY_ISO);
+  const [dueDate, setDueDate] = React.useState<string | null>(
+    defaultDueDate === null ? null : defaultDueDate ?? getLocalTodayIso()
+  );
   const [dueTime, setDueTime] = React.useState<string>('09:30');
   const [listId, setListId] = React.useState<string | null>(defaultListId);
   const [priority, setPriority] = React.useState<Priority>('medium');
@@ -75,7 +79,9 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
     if (open) {
       setTitle('');
       setNotes('');
-      setDueDate(defaultDueDate ?? TODAY_ISO);
+      setDueDate(
+        defaultDueDate === null ? null : defaultDueDate ?? getLocalTodayIso()
+      );
       setDueTime('09:30');
       setListId(defaultListId);
       setPriority('medium');
@@ -176,7 +182,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
           completed: false,
           dueDate,
           dueTime: dueDate ? dueTime || undefined : undefined,
-          reminder: dueDate && dueTime ? 'Promemoria 15 min prima' : undefined,
+          reminder: dueDate && dueTime ? defaultReminder : undefined,
           listId,
           priority,
           recurrence,
@@ -287,7 +293,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          updateDueDate(TODAY_ISO);
+                          updateDueDate(getLocalTodayIso());
                           setShowDatePicker(false);
                         }}
                         className="px-2.5 py-1 rounded text-label-md bg-app-surface-container text-app-on-surface hover:bg-app-primary-container cursor-pointer"
@@ -297,7 +303,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          updateDueDate(addDaysIso(TODAY_ISO, 1));
+                          updateDueDate(addDaysIso(getLocalTodayIso(), 1));
                           setShowDatePicker(false);
                         }}
                         className="px-2.5 py-1 rounded text-label-md bg-app-surface-container text-app-on-surface hover:bg-app-primary-container cursor-pointer"

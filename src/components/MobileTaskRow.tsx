@@ -14,6 +14,7 @@ interface MobileTaskRowProps {
   onOpen: () => void;
   onToggleComplete: () => void;
   isFirstHighlight?: boolean;
+  now?: Date;
 }
 
 export const MobileTaskRow: React.FC<MobileTaskRowProps> = ({
@@ -22,8 +23,9 @@ export const MobileTaskRow: React.FC<MobileTaskRowProps> = ({
   onOpen,
   onToggleComplete,
   isFirstHighlight = false,
+  now,
 }) => {
-  const overdue = isOverdue(task);
+  const overdue = isOverdue(task, now);
   const priorityMeta = getPriorityMeta(task.priority);
   const listColor = list ? getListColorClasses(list.color) : null;
   const attCount = Math.max(task.attachments.length, task.attachmentCount ?? 0);

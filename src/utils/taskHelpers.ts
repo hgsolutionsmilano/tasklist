@@ -7,6 +7,12 @@ import {
   Task,
 } from '../types';
 import {
+  formatLocalHeaderDate,
+  getLocalTodayIso,
+  isTaskOverdue,
+  normalizeDueTimeStrict,
+} from './overdueUtils';
+import {
   addUtcDaysIso,
   APP_TODAY_ISO,
   buildRecurrenceRule,
@@ -21,6 +27,7 @@ import {
 } from './recurrenceEngine';
 
 export const TODAY_ISO = APP_TODAY_ISO;
+export { formatLocalHeaderDate, getLocalTodayIso };
 
 export const WEEKDAY_LETTERS = ['L', 'M', 'M', 'G', 'V', 'S', 'D'];
 export const WEEKDAY_NAMES_LOWER = RECURRENCE_WEEKDAY_NAMES_LOWER;
@@ -40,7 +47,7 @@ export function toIsoDate(date: Date): string {
 }
 
 export function addDaysIso(iso: string, days: number): string {
-  if (!isValidIsoDateString(iso)) return TODAY_ISO;
+  if (!isValidIsoDateString(iso)) return getLocalTodayIso();
   return addUtcDaysIso(iso, days);
 }
 
@@ -55,16 +62,7 @@ export function formatDayHeader(iso: string): string {
 }
 
 export function normalizeDueTime(dueTime: string | null | undefined): string {
-  if (typeof dueTime !== 'string') return '';
-  const trimmed = dueTime.trim();
-  if (!trimmed) return '';
-  const match = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(trimmed);
-  if (!match) return '';
-  const hours = Number(match[1]);
-  const minutes = Number(match[2]);
-  if (!Number.isInteger(hours) || !Number.isInteger(minutes)) return '';
-  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return '';
-  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+  return normalizeDueTimeStrict(dueTime);
 }
 
 /**
@@ -127,14 +125,17 @@ export function formatTaskScheduleLine(
   return formatTaskDueDateTime(dueDate, dueTime) || 'Nessuna data';
 }
 
-export function isOverdue(task: Task): boolean {
-  return !task.completed && task.dueDate !== null && task.dueDate < TODAY_ISO;
+export function isOverdue(task: Task, now: Date = new Date()): boolean {
+  return isTaskOverdue(task, now);
 }
 
-export function isWithinNext7Days(iso: string | null): boolean {
+export function isWithinNext7Days(
+  iso: string | null,
+  referenceTodayIso: string = getLocalTodayIso()
+): boolean {
   if (!iso) return false;
-  const end = addDaysIso(TODAY_ISO, 6);
-  return iso >= TODAY_ISO && iso <= end;
+  const end = addDaysIso(referenceTodayIso, 6);
+  return iso >= referenceTodayIso && iso <= end;
 }
 
 export function buildRecurrenceLabel(

@@ -57,15 +57,35 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidNotificationSettings(ns) {
+      return ns is map
+        && ns.keys().hasAll([
+          'enabled', 'dueSoonEnabled', 'overdueEnabled',
+          'customRemindersEnabled', 'defaultLeadTime', 'timezone'
+        ])
+        && ns.keys().hasOnly([
+          'enabled', 'dueSoonEnabled', 'overdueEnabled',
+          'customRemindersEnabled', 'defaultLeadTime', 'timezone'
+        ])
+        && ns.enabled is bool
+        && ns.dueSoonEnabled is bool
+        && ns.overdueEnabled is bool
+        && ns.customRemindersEnabled is bool
+        && ns.defaultLeadTime is string
+        && ns.defaultLeadTime in ['at_due', '5m', '15m', '30m', '1h', '1d']
+        && ns.timezone is string && ns.timezone.size() >= 1 && ns.timezone.size() <= 80;
+    }
+
     function isValidUserPreferences(data, uid) {
       return data.keys().hasAll(['uid', 'theme', 'defaultReminder', 'defaultSort', 'seeded', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'theme', 'defaultReminder', 'defaultSort', 'seeded', 'collapsedCompletedViews', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'theme', 'defaultReminder', 'defaultSort', 'seeded', 'collapsedCompletedViews', 'notificationSettings', 'updatedAt'])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.theme is string && data.theme in ['light', 'dark']
         && data.defaultReminder is string && data.defaultReminder.size() <= 80
         && data.defaultSort is string && data.defaultSort in ['manual', 'time', 'priority', 'title']
         && data.seeded is bool
         && (!('collapsedCompletedViews' in data) || (data.collapsedCompletedViews is map && data.collapsedCompletedViews.size() <= 50))
+        && (!('notificationSettings' in data) || isValidNotificationSettings(data.notificationSettings))
         && data.updatedAt is timestamp;
     }
 
@@ -255,6 +275,31 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidUserDevice(data, uid, deviceId) {
+      return data.keys().hasAll([
+          'uid', 'deviceId', 'token', 'platform', 'browser', 'deviceLabel',
+          'standalone', 'permission', 'notificationsEnabled', 'timezone',
+          'updatedAt', 'lastSeenAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'deviceId', 'token', 'platform', 'browser', 'deviceLabel',
+          'standalone', 'permission', 'notificationsEnabled', 'timezone',
+          'updatedAt', 'lastSeenAt'
+        ])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.deviceId is string && data.deviceId == deviceId && isValidId(data.deviceId)
+        && data.token is string && data.token.size() <= 4096
+        && data.platform is string && data.platform in ['desktop', 'android', 'ios', 'other']
+        && data.browser is string && data.browser.size() >= 1 && data.browser.size() <= 40
+        && data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 120
+        && data.standalone is bool
+        && data.permission is string && data.permission in ['default', 'granted', 'denied', 'unsupported']
+        && data.notificationsEnabled is bool
+        && data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 80
+        && data.updatedAt is timestamp
+        && data.lastSeenAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Match Blocks
     // -------------------------------------------------------------------------
@@ -288,7 +333,7 @@ service cloud.firestore {
           && isValidUserPreferences(incoming(), uid)
           && incoming().uid == existing().uid
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'defaultReminder', 'defaultSort', 'seeded', 'collapsedCompletedViews', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'defaultReminder', 'defaultSort', 'seeded', 'collapsedCompletedViews', 'notificationSettings', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -328,6 +373,35 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt']);
         allow delete: if false;
+      }
+
+      match /devices/{deviceId} {
+        allow get: if isVerifiedOwner(uid) && isValidId(deviceId);
+        allow list: if isVerifiedOwner(uid) && existing().uid == request.auth.uid;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(deviceId)
+          && isValidUserDevice(incoming(), uid, deviceId)
+          && incoming().updatedAt == request.time
+          && incoming().lastSeenAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(uid));
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(deviceId)
+          && isValidUserDevice(incoming(), uid, deviceId)
+          && incoming().uid == existing().uid
+          && incoming().deviceId == existing().deviceId
+          && incoming().updatedAt == request.time
+          && incoming().lastSeenAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'token', 'platform', 'browser', 'deviceLabel', 'standalone',
+            'permission', 'notificationsEnabled', 'timezone', 'updatedAt', 'lastSeenAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(deviceId);
+      }
+
+      match /notificationLogs/{logId} {
+        allow get: if isVerifiedOwner(uid) && isValidId(logId);
+        allow list: if isVerifiedOwner(uid) && existing().uid == request.auth.uid;
+        allow create, update, delete: if false;
       }
 
       match /tasks/{taskId} {

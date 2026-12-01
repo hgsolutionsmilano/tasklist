@@ -1,0 +1,22 @@
+{
+  "name": "tasklist-functions",
+  "private": true,
+  "description": "Cloud Functions v2 per schedulazione notifiche push FCM e calcolo badge attività scadute di Tasklist",
+  "engines": {
+    "node": "20"
+  },
+  "main": "lib/index.js",
+  "scripts": {
+    "build": "tsc",
+    "lint": "tsc --noEmit",
+    "serve": "npm run build && firebase emulators:start --only functions"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.2.0",
+    "firebase-functions": "^6.3.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "typescript": "^5.8.2"
+  }
+}

@@ -21,6 +21,8 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   Attachment,
   ListColorToken,
+  NotificationLeadTime,
+  NotificationSettings,
   RecurrenceRule,
   SortMode,
   Subtask,
@@ -38,11 +40,11 @@ import {
   mapFirestoreAttachmentError,
 } from '../utils/attachmentUtils';
 import { sanitizeCollapsedViewsMap } from '../utils/collapsePreferences';
+import { getLocalTodayIso } from '../utils/overdueUtils';
 import {
   formatUtcCreatedAtLabel,
   isValidIsoDateString,
 } from '../utils/recurrenceEngine';
-import { TODAY_ISO } from '../utils/taskHelpers';
 import {
   buildFirestoreInlineAttachment,
   checkStorageBucketAvailable,
@@ -161,7 +163,7 @@ function buildTaskDocumentPayload(
     subtasks: normalizeSubtasksForFirestore(task.subtasks),
     attachmentCount: Math.max(0, Math.min(100, task.attachmentCount)),
     createdAtLabel: clampStr(
-      task.createdAtLabel || formatUtcCreatedAtLabel(TODAY_ISO),
+      task.createdAtLabel || formatUtcCreatedAtLabel(getLocalTodayIso()),
       32
     ),
     updatedAt: serverTimestamp(),
@@ -384,6 +386,61 @@ function mapTaskSnapshotData(
   };
 }
 
+export function getDefaultNotificationSettings(): NotificationSettings {
+  const tz =
+    typeof Intl !== 'undefined'
+      ? Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Rome'
+      : 'Europe/Rome';
+  return {
+    enabled: false,
+    dueSoonEnabled: true,
+    overdueEnabled: true,
+    customRemindersEnabled: true,
+    defaultLeadTime: '15m',
+    timezone: tz.slice(0, 80),
+  };
+}
+
+export function sanitizeNotificationSettings(
+  raw: unknown
+): NotificationSettings {
+  const defaults = getDefaultNotificationSettings();
+  if (!raw || typeof raw !== 'object') return defaults;
+  const r = raw as Record<string, unknown>;
+  const allowedLeadTimes: NotificationLeadTime[] = [
+    'at_due',
+    '5m',
+    '15m',
+    '30m',
+    '1h',
+    '1d',
+  ];
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : defaults.enabled,
+    dueSoonEnabled:
+      typeof r.dueSoonEnabled === 'boolean'
+        ? r.dueSoonEnabled
+        : defaults.dueSoonEnabled,
+    overdueEnabled:
+      typeof r.overdueEnabled === 'boolean'
+        ? r.overdueEnabled
+        : defaults.overdueEnabled,
+    customRemindersEnabled:
+      typeof r.customRemindersEnabled === 'boolean'
+        ? r.customRemindersEnabled
+        : defaults.customRemindersEnabled,
+    defaultLeadTime: allowedLeadTimes.includes(
+      r.defaultLeadTime as NotificationLeadTime
+    )
+      ? (r.defaultLeadTime as NotificationLeadTime)
+      : defaults.defaultLeadTime,
+    timezone:
+      typeof r.timezone === 'string' && r.timezone.trim().length > 0
+        ? clampStr(r.timezone.trim(), 80)
+        : defaults.timezone,
+  };
+}
+
 export async function ensureUserProvisioned(user: User): Promise<void> {
   const uid = user.uid;
   const userRef = doc(db, 'users', uid);
@@ -448,6 +505,7 @@ export async function ensureUserProvisioned(user: User): Promise<void> {
         defaultReminder: 'Promemoria 15 min prima',
         defaultSort: 'manual',
         seeded: true,
+        notificationSettings: getDefaultNotificationSettings(),
         updatedAt: serverTimestamp(),
       });
 
@@ -523,6 +581,7 @@ export function subscribePreferences(
         collapsedCompletedViews: d.collapsedCompletedViews
           ? sanitizeCollapsedViewsMap(d.collapsedCompletedViews)
           : undefined,
+        notificationSettings: sanitizeNotificationSettings(d.notificationSettings),
       });
     },
     (error) => handleFirestoreError(error, OperationType.GET, path)
@@ -840,7 +899,7 @@ export async function createTaskWithAttachments(
                   ? input.occurrenceIndex ?? 0
                   : undefined,
               attachmentCount: 0,
-              createdAtLabel: formatUtcCreatedAtLabel(TODAY_ISO),
+              createdAtLabel: formatUtcCreatedAtLabel(getLocalTodayIso()),
             },
             true
           )
@@ -992,7 +1051,7 @@ export async function createTaskWithAttachments(
             occurrenceIndex:
               input.recurrence.type !== 'none' ? input.occurrenceIndex ?? 0 : undefined,
             attachmentCount: resolvedAttachments.length,
-            createdAtLabel: formatUtcCreatedAtLabel(TODAY_ISO),
+            createdAtLabel: formatUtcCreatedAtLabel(getLocalTodayIso()),
           },
           true
         )
@@ -1178,7 +1237,7 @@ export async function toggleTaskCompletedInFirestore(
       uid,
       task,
       firestoreRecurrenceAdapter,
-      { completionDateIso: TODAY_ISO }
+      { completionDateIso: getLocalTodayIso() }
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -1195,7 +1254,7 @@ export async function reconcilePendingRecurringTaskInFirestore(
       uid,
       task,
       firestoreRecurrenceAdapter,
-      { referenceDateIso: TODAY_ISO }
+      { referenceDateIso: getLocalTodayIso() }
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -1802,10 +1861,11 @@ export async function rescheduleOverdueTasksInFirestore(
   if (taskIds.length === 0) return;
   const path = `users/${uid}/tasks`;
   try {
+    const todayIso = getLocalTodayIso();
     const batch = writeBatch(db);
     taskIds.forEach((id) => {
       batch.update(doc(db, 'users', uid, 'tasks', id), {
-        dueDate: TODAY_ISO,
+        dueDate: todayIso,
         updatedAt: serverTimestamp(),
       });
     });
@@ -1858,6 +1918,11 @@ export async function updatePreferencesInFirestore(
   if (patch.collapsedCompletedViews !== undefined) {
     payload.collapsedCompletedViews = sanitizeCollapsedViewsMap(
       patch.collapsedCompletedViews
+    );
+  }
+  if (patch.notificationSettings !== undefined) {
+    payload.notificationSettings = sanitizeNotificationSettings(
+      patch.notificationSettings
     );
   }
   try {

@@ -74,6 +74,10 @@
           "type": "object",
           "description": "Mappa booleana limitata (max 50 chiavi) dello stato di collassamento per vista delle attività completate."
         },
+        "notificationSettings": {
+          "type": "object",
+          "description": "Preferenze notifiche push FCM (enabled, dueSoonEnabled, overdueEnabled, customRemindersEnabled, defaultLeadTime, timezone)."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -421,6 +425,131 @@
         }
       },
       "required": ["uid", "active", "createdAt", "updatedAt"]
+    },
+    "UserDevice": {
+      "title": "UserDevice",
+      "description": "Dispositivo/browser autorizzato dall'utente per ricevere notifiche push FCM e sincronizzare il badge.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "token": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["desktop", "android", "ios", "other"],
+          "maxLength": 16
+        },
+        "browser": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "deviceLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "standalone": {
+          "type": "boolean"
+        },
+        "permission": {
+          "type": "string",
+          "enum": ["default", "granted", "denied", "unsupported"],
+          "maxLength": 16
+        },
+        "notificationsEnabled": {
+          "type": "boolean"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "deviceId",
+        "token",
+        "platform",
+        "browser",
+        "deviceLabel",
+        "standalone",
+        "permission",
+        "notificationsEnabled",
+        "timezone",
+        "updatedAt",
+        "lastSeenAt"
+      ]
+    },
+    "NotificationLog": {
+      "title": "NotificationLog",
+      "description": "Registro idempotente degli invii push FCM gestito esclusivamente dal backend Admin SDK / Cloud Functions.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["dueSoon", "overdue"],
+          "maxLength": 16
+        },
+        "dueKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "sent", "skipped", "cancelled", "failed"],
+          "maxLength": 16
+        },
+        "sentCount": {
+          "type": "integer"
+        },
+        "failureCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "taskId", "kind", "dueKey", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -451,6 +580,14 @@
     "/users/{uid}/recurrenceSeries/{seriesId}": {
       "schema": { "$ref": "#/entities/RecurrenceSeries" },
       "description": "Registro stato serie ricorrenti per prevenire rigenerazione dopo eliminazione della serie."
+    },
+    "/users/{uid}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/UserDevice" },
+      "description": "Token FCM e metadati dei dispositivi autorizzati dall'utente per le notifiche push."
+    },
+    "/users/{uid}/notificationLogs/{logId}": {
+      "schema": { "$ref": "#/entities/NotificationLog" },
+      "description": "Registro di deduplicazione notifiche push (sola lettura lato proprietario, scrittura solo Admin SDK)."
     }
   }
 }

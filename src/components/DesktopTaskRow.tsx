@@ -15,6 +15,7 @@ interface DesktopTaskRowProps {
   onSelect: () => void;
   onToggleComplete: () => void;
   variant?: 'default' | 'overdue';
+  now?: Date;
 }
 
 export const DesktopTaskRow: React.FC<DesktopTaskRowProps> = ({
@@ -24,8 +25,9 @@ export const DesktopTaskRow: React.FC<DesktopTaskRowProps> = ({
   onSelect,
   onToggleComplete,
   variant = 'default',
+  now,
 }) => {
-  const overdue = variant === 'overdue' || isOverdue(task);
+  const overdue = variant === 'overdue' || isOverdue(task, now);
   const priorityMeta = getPriorityMeta(task.priority);
   const listColor = list ? getListColorClasses(list.color) : null;
   const attCount = Math.max(task.attachments.length, task.attachmentCount ?? 0);

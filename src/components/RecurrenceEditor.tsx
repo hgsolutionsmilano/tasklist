@@ -5,7 +5,7 @@ import {
   getMondayWeekdayIndexFromIso,
   parseIsoDateParts,
 } from '../utils/recurrenceEngine';
-import { TODAY_ISO, WEEKDAY_LETTERS } from '../utils/taskHelpers';
+import { getLocalTodayIso, WEEKDAY_LETTERS } from '../utils/taskHelpers';
 import { Icon } from './Icon';
 
 interface RecurrenceEditorProps {
@@ -19,9 +19,9 @@ export const RecurrenceEditor: React.FC<RecurrenceEditorProps> = ({
   value,
   onChange,
   variant = 'desktop',
-  referenceDate = TODAY_ISO,
+  referenceDate,
 }) => {
-  const effectiveRefDate = referenceDate || TODAY_ISO;
+  const effectiveRefDate = referenceDate || getLocalTodayIso();
 
   const [showCustom, setShowCustom] = React.useState(
     value.type === 'weekly' ||

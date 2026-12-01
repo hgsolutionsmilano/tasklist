@@ -10,8 +10,11 @@ import {
   cyclePriority,
   formatTaskScheduleLine,
   getListColorClasses,
+  getLocalTodayIso,
   getPriorityMeta,
 } from '../utils/taskHelpers';
+import { LEAD_TIME_OPTIONS } from '../utils/overdueUtils';
+import { refreshRecurrencePreview } from '../utils/recurrenceEngine';
 import { AttachmentCard } from './AttachmentCard';
 import { AttachmentUploadStatusList } from './AttachmentUploadStatusList';
 import { Icon } from './Icon';
@@ -54,6 +57,7 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
   removingAttachmentIds = {},
   attachmentDownloadErrors = {},
 }) => {
+  const [editingSchedule, setEditingSchedule] = React.useState(false);
   const [editingRecurrence, setEditingRecurrence] = React.useState(false);
   const [addingSubtask, setAddingSubtask] = React.useState(false);
   const [subtaskDraft, setSubtaskDraft] = React.useState('');
@@ -239,18 +243,22 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
 
         {/* Schedule & Recurrence Card */}
         <section className="p-gutter-lg rounded-md bg-app-surface-container-low border border-app-outline-variant flex flex-col gap-gutter-md">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-gutter-md">
+          <div className="flex items-center justify-between gap-gutter-sm">
+            <button
+              type="button"
+              onClick={() => setEditingSchedule((p) => !p)}
+              className="flex items-center gap-gutter-md text-left min-w-0"
+            >
               <Icon name="event" size={20} className="text-app-primary" />
-              <div>
+              <div className="min-w-0">
                 <p className="font-title text-title-md text-app-on-surface tabular-nums">
                   {formatTaskScheduleLine(task.dueDate, task.dueTime)}
                 </p>
                 <p className="font-label text-label-md text-app-on-surface-variant">
-                  {task.reminder ?? 'Nessun promemoria'}
+                  {task.reminder ?? 'Nessun promemoria'} · Tocca per modificare
                 </p>
               </div>
-            </div>
+            </button>
             <button
               type="button"
               aria-label={priorityMeta.label}
@@ -262,6 +270,55 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
               <Icon name="flag" size={18} filled={task.priority !== 'none'} />
             </button>
           </div>
+
+          {editingSchedule && (
+            <div className="pt-gutter-sm border-t border-app-outline-variant flex flex-col gap-2">
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="date"
+                  value={task.dueDate ?? ''}
+                  onChange={(e) => {
+                    const nextDue = e.target.value || null;
+                    onUpdateTask(task.id, {
+                      dueDate: nextDue,
+                      ...(task.recurrence.type !== 'none'
+                        ? { recurrence: refreshRecurrencePreview(task.recurrence, nextDue) }
+                        : {}),
+                    });
+                  }}
+                  className="px-2.5 py-1.5 rounded border border-app-outline-variant bg-app-surface-container-lowest text-label-md text-app-on-surface"
+                />
+                <input
+                  type="time"
+                  value={task.dueTime ?? ''}
+                  onChange={(e) =>
+                    onUpdateTask(task.id, {
+                      dueTime: e.target.value || undefined,
+                      dueDate: task.dueDate ?? getLocalTodayIso(),
+                    })
+                  }
+                  className="px-2.5 py-1.5 rounded border border-app-outline-variant bg-app-surface-container-lowest text-label-md text-app-on-surface tabular-nums"
+                />
+              </div>
+              <select
+                aria-label="Promemoria attività"
+                value={task.reminder ?? ''}
+                onChange={(e) =>
+                  onUpdateTask(task.id, {
+                    reminder: e.target.value || undefined,
+                  })
+                }
+                className="px-2.5 py-2 rounded border border-app-outline-variant bg-app-surface-container-lowest text-label-md text-app-on-surface"
+              >
+                <option value="">Nessun promemoria</option>
+                {LEAD_TIME_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.taskReminderLabel}>
+                    {opt.taskReminderLabel}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div className="pt-gutter-md border-t border-app-outline-variant flex items-center justify-between gap-gutter-sm">
             <div className="flex items-center gap-gutter-md min-w-0">
