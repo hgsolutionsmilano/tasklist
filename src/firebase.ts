@@ -8,6 +8,9 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
+// Prevent Firebase Storage Web SDK from silently retrying failed/unreachable uploads for 10 minutes
+storage.maxUploadRetryTime = 25_000;
+storage.maxOperationRetryTime = 15_000;
 export const googleProvider = new GoogleAuthProvider();
 
 export enum OperationType {

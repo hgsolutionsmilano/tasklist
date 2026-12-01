@@ -1,5 +1,10 @@
 import React from 'react';
 import { prepareAttachmentFile } from '../services/attachmentService';
+import {
+  attachmentUploadManager,
+  useUploadJobs,
+} from '../services/attachmentUploadManager';
+import { CreateTaskUploadOptions } from '../services/firestoreService';
 import { Attachment, Priority, RecurrenceRule, Task, TaskList } from '../types';
 import {
   addDaysIso,
@@ -11,6 +16,8 @@ import {
   TODAY_ISO,
 } from '../utils/taskHelpers';
 import { refreshRecurrencePreview } from '../utils/recurrenceEngine';
+import { AttachmentError } from '../utils/attachmentUtils';
+import { AttachmentUploadStatusList } from './AttachmentUploadStatusList';
 import { Icon } from './Icon';
 import { RecurrenceEditor } from './RecurrenceEditor';
 
@@ -20,7 +27,10 @@ interface QuickAddMobileSheetProps {
   defaultListId: string | null;
   defaultDueDate: string | null;
   onClose: () => void;
-  onCreateTask: (task: Omit<Task, 'id' | 'createdAtLabel'>) => Promise<void>;
+  onCreateTask: (
+    task: Omit<Task, 'id' | 'createdAtLabel'>,
+    options?: CreateTaskUploadOptions
+  ) => Promise<void>;
 }
 
 export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
@@ -47,6 +57,17 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const titleInputRef = React.useRef<HTMLInputElement>(null);
+  const submitAbortRef = React.useRef<AbortController | null>(null);
+  const uploadJobs = useUploadJobs(open ? 'quick-add-mobile' : null);
+
+  const handleRequestClose = React.useCallback(() => {
+    if (submitAbortRef.current) {
+      submitAbortRef.current.abort();
+      submitAbortRef.current = null;
+    }
+    attachmentUploadManager.clearScope('quick-add-mobile', true);
+    onClose();
+  }, [onClose]);
 
   React.useEffect(() => {
     if (open) {
@@ -61,7 +82,12 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
       setShowDateEditor(false);
       setSubmitting(false);
       setAttachmentError(null);
+      attachmentUploadManager.clearScope('quick-add-mobile', true);
       setTimeout(() => titleInputRef.current?.focus(), 60);
+    } else if (submitAbortRef.current) {
+      submitAbortRef.current.abort();
+      submitAbortRef.current = null;
+      attachmentUploadManager.clearScope('quick-add-mobile', true);
     }
   }, [open, defaultListId, defaultDueDate]);
 
@@ -125,28 +151,57 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
     }
     setSubmitting(true);
     setAttachmentError(null);
+
+    const controller = new AbortController();
+    submitAbortRef.current = controller;
+    const batch = attachmentUploadManager.beginExternalUploadBatch(
+      'quick-add-mobile',
+      attachments,
+      () => controller.abort()
+    );
+
     try {
-      await onCreateTask({
-        title: trimmed,
-        notes: notes.trim(),
-        completed: false,
-        dueDate,
-        dueTime: dueDate ? dueTime || undefined : undefined,
-        reminder: dueDate && dueTime ? 'Promemoria 15 min prima' : undefined,
-        listId,
-        priority,
-        recurrence,
-        subtasks: [],
-        attachments,
-      });
+      await onCreateTask(
+        {
+          title: trimmed,
+          notes: notes.trim(),
+          completed: false,
+          dueDate,
+          dueTime: dueDate ? dueTime || undefined : undefined,
+          reminder: dueDate && dueTime ? 'Promemoria 15 min prima' : undefined,
+          listId,
+          priority,
+          recurrence,
+          subtasks: [],
+          attachments,
+        },
+        {
+          signal: controller.signal,
+          onAttachmentProgress: (attId, progress) =>
+            batch.setProgress(attId, progress),
+          onAttachmentPhase: (attId, phase, err) =>
+            batch.setPhase(attId, phase, err),
+        }
+      );
+      batch.clearBatchJobs();
       onClose();
     } catch (err) {
-      setAttachmentError(
-        err instanceof Error
-          ? err.message
-          : 'Errore durante il salvataggio dell’attività o degli allegati.'
-      );
+      batch.finalizeUnsettledAsError(err);
+      if (err instanceof AttachmentError && err.code === 'CANCELED') {
+        setAttachmentError(
+          'Caricamento allegati annullato. Puoi riprovare o rimuovere gli allegati.'
+        );
+      } else {
+        setAttachmentError(
+          err instanceof Error
+            ? err.message
+            : 'Errore durante il salvataggio dell’attività o degli allegati.'
+        );
+      }
     } finally {
+      if (submitAbortRef.current === controller) {
+        submitAbortRef.current = null;
+      }
       setSubmitting(false);
     }
   };
@@ -154,7 +209,7 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
   return (
     <div
       className="fixed inset-0 z-50 bg-app-inverse-surface/35 flex flex-col justify-end lg:hidden"
-      onClick={onClose}
+      onClick={handleRequestClose}
     >
       <section
         role="dialog"
@@ -177,7 +232,7 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
           <button
             type="button"
             aria-label="Chiudi"
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="w-9 h-9 inline-flex items-center justify-center rounded text-app-on-surface-variant"
           >
             <Icon name="close" size={20} />
@@ -312,6 +367,16 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
               </p>
             )}
 
+            {uploadJobs.length > 0 && (
+              <AttachmentUploadStatusList
+                jobs={uploadJobs}
+                compact
+                onCancel={(jobId) => attachmentUploadManager.cancelJob(jobId)}
+                onRetry={() => undefined}
+                onDismiss={(jobId) => attachmentUploadManager.dismissJob(jobId)}
+              />
+            )}
+
             {attachments.length > 0 && (
               <div className="flex flex-wrap gap-gutter-xs">
                 {attachments.map((att) => (
@@ -331,7 +396,7 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
                       onClick={() =>
                         setAttachments((prev) => prev.filter((a) => a.id !== att.id))
                       }
-                      className="inline-flex items-center justify-center w-4 h-4 rounded-full"
+                      className="inline-flex items-center justify-center w-4 h-4 rounded-full disabled:opacity-40"
                     >
                       <Icon name="close" size={14} />
                     </button>
@@ -342,14 +407,31 @@ export const QuickAddMobileSheet: React.FC<QuickAddMobileSheetProps> = ({
           </div>
 
           {/* Primary Submit */}
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded bg-app-primary text-app-on-primary font-label text-label-lg disabled:opacity-60"
-          >
-            {submitting && <Icon name="sync" size={16} className="animate-spin" />}
-            <span>{submitting ? 'Salvataggio...' : 'Salva attività'}</span>
-          </button>
+          <div className="flex items-center gap-gutter-sm">
+            {submitting && (
+              <button
+                type="button"
+                onClick={() => submitAbortRef.current?.abort()}
+                className="px-gutter-md py-gutter-md rounded border border-app-outline-variant bg-app-surface-container-lowest text-app-on-surface font-label text-label-lg"
+              >
+                Annulla
+              </button>
+            )}
+            <button
+              type="submit"
+              disabled={submitting}
+              className="flex-1 inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded bg-app-primary text-app-on-primary font-label text-label-lg disabled:opacity-60"
+            >
+              {submitting && <Icon name="sync" size={16} className="animate-spin" />}
+              <span>
+                {submitting
+                  ? attachments.some((a) => Boolean(a.pendingUpload))
+                    ? 'Caricamento...'
+                    : 'Salvataggio...'
+                  : 'Salva attività'}
+              </span>
+            </button>
+          </div>
         </form>
       </section>
     </div>

@@ -1,5 +1,10 @@
 import React from 'react';
 import { prepareAttachmentFile } from '../services/attachmentService';
+import {
+  attachmentUploadManager,
+  useUploadJobs,
+} from '../services/attachmentUploadManager';
+import { CreateTaskUploadOptions } from '../services/firestoreService';
 import { Attachment, Priority, RecurrenceRule, Task, TaskList } from '../types';
 import {
   addDaysIso,
@@ -11,6 +16,8 @@ import {
   TODAY_ISO,
 } from '../utils/taskHelpers';
 import { refreshRecurrencePreview } from '../utils/recurrenceEngine';
+import { AttachmentError } from '../utils/attachmentUtils';
+import { AttachmentUploadStatusList } from './AttachmentUploadStatusList';
 import { Icon } from './Icon';
 import { RecurrenceEditor } from './RecurrenceEditor';
 
@@ -20,7 +27,10 @@ interface QuickAddDesktopModalProps {
   defaultListId: string | null;
   defaultDueDate: string | null;
   onClose: () => void;
-  onCreateTask: (task: Omit<Task, 'id' | 'createdAtLabel'>) => Promise<void>;
+  onCreateTask: (
+    task: Omit<Task, 'id' | 'createdAtLabel'>,
+    options?: CreateTaskUploadOptions
+  ) => Promise<void>;
 }
 
 export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
@@ -49,6 +59,17 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const titleInputRef = React.useRef<HTMLInputElement>(null);
+  const submitAbortRef = React.useRef<AbortController | null>(null);
+  const uploadJobs = useUploadJobs(open ? 'quick-add-desktop' : null);
+
+  const handleRequestClose = React.useCallback(() => {
+    if (submitAbortRef.current) {
+      submitAbortRef.current.abort();
+      submitAbortRef.current = null;
+    }
+    attachmentUploadManager.clearScope('quick-add-desktop', true);
+    onClose();
+  }, [onClose]);
 
   React.useEffect(() => {
     if (open) {
@@ -64,18 +85,25 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
       setShowListPicker(false);
       setSubmitting(false);
       setAttachmentError(null);
+      attachmentUploadManager.clearScope('quick-add-desktop', true);
       setTimeout(() => titleInputRef.current?.focus(), 40);
+    } else if (submitAbortRef.current) {
+      submitAbortRef.current.abort();
+      submitAbortRef.current = null;
+      attachmentUploadManager.clearScope('quick-add-desktop', true);
     }
   }, [open, defaultListId, defaultDueDate]);
 
   React.useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) onClose();
+      if (e.key === 'Escape') {
+        handleRequestClose();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose, submitting]);
+  }, [open, handleRequestClose]);
 
   if (!open) return null;
 
@@ -131,28 +159,57 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
     }
     setSubmitting(true);
     setAttachmentError(null);
+
+    const controller = new AbortController();
+    submitAbortRef.current = controller;
+    const batch = attachmentUploadManager.beginExternalUploadBatch(
+      'quick-add-desktop',
+      attachments,
+      () => controller.abort()
+    );
+
     try {
-      await onCreateTask({
-        title: trimmed,
-        notes: notes.trim(),
-        completed: false,
-        dueDate,
-        dueTime: dueDate ? dueTime || undefined : undefined,
-        reminder: dueDate && dueTime ? 'Promemoria 15 min prima' : undefined,
-        listId,
-        priority,
-        recurrence,
-        subtasks: [],
-        attachments,
-      });
+      await onCreateTask(
+        {
+          title: trimmed,
+          notes: notes.trim(),
+          completed: false,
+          dueDate,
+          dueTime: dueDate ? dueTime || undefined : undefined,
+          reminder: dueDate && dueTime ? 'Promemoria 15 min prima' : undefined,
+          listId,
+          priority,
+          recurrence,
+          subtasks: [],
+          attachments,
+        },
+        {
+          signal: controller.signal,
+          onAttachmentProgress: (attId, progress) =>
+            batch.setProgress(attId, progress),
+          onAttachmentPhase: (attId, phase, err) =>
+            batch.setPhase(attId, phase, err),
+        }
+      );
+      batch.clearBatchJobs();
       onClose();
     } catch (err) {
-      setAttachmentError(
-        err instanceof Error
-          ? err.message
-          : 'Errore durante il salvataggio dell’attività o degli allegati.'
-      );
+      batch.finalizeUnsettledAsError(err);
+      if (err instanceof AttachmentError && err.code === 'CANCELED') {
+        setAttachmentError(
+          'Caricamento allegati annullato. Puoi riprovare o rimuovere gli allegati.'
+        );
+      } else {
+        setAttachmentError(
+          err instanceof Error
+            ? err.message
+            : 'Errore durante il salvataggio dell’attività o degli allegati.'
+        );
+      }
     } finally {
+      if (submitAbortRef.current === controller) {
+        submitAbortRef.current = null;
+      }
       setSubmitting(false);
     }
   };
@@ -160,7 +217,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-40 bg-app-inverse-surface/30 flex items-center justify-center p-gutter-lg"
-      onClick={onClose}
+      onClick={handleRequestClose}
     >
       <section
         role="dialog"
@@ -182,7 +239,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
           <button
             type="button"
             aria-label="Chiudi finestra"
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="inline-flex items-center justify-center w-9 h-9 rounded text-app-on-surface-variant hover:bg-app-surface-container transition-colors cursor-pointer"
           >
             <Icon name="close" size={20} />
@@ -420,6 +477,16 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
                 </p>
               )}
 
+              {uploadJobs.length > 0 && (
+                <AttachmentUploadStatusList
+                  jobs={uploadJobs}
+                  compact
+                  onCancel={(jobId) => attachmentUploadManager.cancelJob(jobId)}
+                  onRetry={() => undefined}
+                  onDismiss={(jobId) => attachmentUploadManager.dismissJob(jobId)}
+                />
+              )}
+
               {attachments.length > 0 && (
                 <div className="flex flex-wrap items-center gap-gutter-sm">
                   {attachments.map((att) => (
@@ -447,7 +514,7 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
                         onClick={() =>
                           setAttachments((prev) => prev.filter((a) => a.id !== att.id))
                         }
-                        className="inline-flex items-center justify-center w-4 h-4 rounded-full hover:bg-app-surface-container-highest cursor-pointer"
+                        className="inline-flex items-center justify-center w-4 h-4 rounded-full hover:bg-app-surface-container-highest cursor-pointer disabled:opacity-40"
                       >
                         <Icon name="close" size={14} />
                       </button>
@@ -461,11 +528,16 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
           <footer className="px-gutter-xl py-gutter-lg bg-app-surface-container-low border-t border-app-outline-variant flex items-center justify-end gap-gutter-md shrink-0">
             <button
               type="button"
-              disabled={submitting}
-              onClick={onClose}
-              className="inline-flex items-center justify-center px-gutter-lg py-gutter-sm rounded bg-app-surface-container-lowest border border-app-outline-variant text-app-on-surface font-label text-label-lg hover:bg-app-surface-container transition-colors cursor-pointer disabled:opacity-50"
+              onClick={() => {
+                if (submitting) {
+                  submitAbortRef.current?.abort();
+                } else {
+                  handleRequestClose();
+                }
+              }}
+              className="inline-flex items-center justify-center px-gutter-lg py-gutter-sm rounded bg-app-surface-container-lowest border border-app-outline-variant text-app-on-surface font-label text-label-lg hover:bg-app-surface-container transition-colors cursor-pointer"
             >
-              Annulla
+              {submitting ? 'Annulla caricamento' : 'Annulla'}
             </button>
             <button
               type="submit"
@@ -473,7 +545,13 @@ export const QuickAddDesktopModal: React.FC<QuickAddDesktopModalProps> = ({
               className="inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-app-primary text-app-on-primary font-label text-label-lg hover:opacity-90 transition-colors cursor-pointer disabled:opacity-60"
             >
               {submitting && <Icon name="sync" size={16} className="animate-spin" />}
-              <span>{submitting ? 'Salvataggio...' : 'Aggiungi attività'}</span>
+              <span>
+                {submitting
+                  ? attachments.some((a) => Boolean(a.pendingUpload))
+                    ? 'Caricamento e salvataggio...'
+                    : 'Salvataggio...'
+                  : 'Aggiungi attività'}
+              </span>
             </button>
           </footer>
         </form>

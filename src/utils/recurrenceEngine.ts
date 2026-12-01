@@ -697,6 +697,11 @@ export function buildNextOccurrenceDraft(params: {
     (att): Attachment => {
       const displayName = att.originalName ?? att.name;
       const isStorageBacked = Boolean(att.storagePath);
+      const isChunkBacked =
+        att.storageMode === 'firestore-chunks' &&
+        typeof att.chunkCount === 'number' &&
+        att.chunkCount > 0;
+      const isSharedBinary = isStorageBacked || isChunkBacked;
       return {
         id: att.id,
         uid: att.uid,
@@ -709,16 +714,18 @@ export function buildNextOccurrenceDraft(params: {
         sizeLabel: att.sizeLabel,
         kind: att.kind,
         storagePath: att.storagePath,
-        sharedStorageRef: isStorageBacked ? true : att.sharedStorageRef,
-        sourceTaskId: isStorageBacked
+        storageMode: att.storageMode,
+        chunkCount: att.chunkCount,
+        sharedStorageRef: isSharedBinary ? true : att.sharedStorageRef,
+        sourceTaskId: isSharedBinary
           ? att.sourceTaskId ?? att.taskId ?? sourceTask.id
           : att.sourceTaskId,
-        sourceAttachmentId: isStorageBacked
+        sourceAttachmentId: isSharedBinary
           ? att.sourceAttachmentId ?? att.id
           : att.sourceAttachmentId,
         sha256: att.sha256,
         previewText: att.previewText,
-        dataUrl: !isStorageBacked ? att.dataUrl : undefined,
+        dataUrl: !isSharedBinary ? att.dataUrl : undefined,
       };
     }
   );

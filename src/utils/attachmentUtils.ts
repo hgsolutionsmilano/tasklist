@@ -1,6 +1,9 @@
 import { Attachment, AttachmentKind } from '../types';
 
 export const MAX_ATTACHMENT_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+export const FIRESTORE_INLINE_MAX_BYTES = 512 * 1024; // 512 KB raw binary -> ~699 KB Base64 Data URI
+export const FIRESTORE_CHUNK_SIZE_BYTES = 512 * 1024; // 512 KB raw per chunk -> ~683 KB Base64 doc field
+export const FIRESTORE_CHUNKS_MAX_BYTES = 10 * 1024 * 1024; // 10 MB max when Firebase Storage is unavailable
 export const MAX_ATTACHMENT_NAME_LENGTH = 180;
 export const MAX_STORAGE_NAME_LENGTH = 120;
 
@@ -14,9 +17,14 @@ export type AttachmentErrorCode =
   | 'MIME_MISMATCH'
   | 'CORRUPTED_INTEGRITY'
   | 'UNAUTHORIZED'
+  | 'SESSION_EXPIRED'
   | 'NOT_FOUND'
   | 'NETWORK_ERROR'
   | 'STORAGE_UNAVAILABLE'
+  | 'QUOTA_EXCEEDED'
+  | 'FIRESTORE_SAVE_FAILED'
+  | 'TOO_MANY_ATTACHMENTS'
+  | 'CANCELED'
   | 'NO_BINARY_DATA';
 
 export class AttachmentError extends Error {
@@ -34,6 +42,7 @@ export class AttachmentError extends Error {
 export type AttachmentOperationName =
   | 'validate'
   | 'upload'
+  | 'cancel'
   | 'download'
   | 'preview'
   | 'delete'
@@ -48,6 +57,7 @@ export interface AttachmentLogEntry {
   mimeType?: string;
   outcome: 'started' | 'success' | 'blocked' | 'error';
   errorCode?: string;
+  rawCode?: string;
   errorMessage?: string;
 }
 
@@ -77,6 +87,7 @@ export function logAttachmentEvent(
     mimeType: entry.mimeType,
     outcome: entry.outcome,
     errorCode: entry.errorCode,
+    ...(entry.rawCode ? { rawCode: entry.rawCode } : {}),
     errorMessage: entry.errorMessage,
   };
 
@@ -659,6 +670,24 @@ export async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
 }
 
 /**
+ * Losslessly encodes raw Uint8Array bytes to Base64 without any UTF-8 text conversion
+ * or spread-argument stack overflow on large buffers.
+ */
+export function encodeBytesToBase64(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x8000; // 32 KB slices
+  const parts: string[] = [];
+  for (let offset = 0; offset < bytes.byteLength; offset += CHUNK_SIZE) {
+    const end = Math.min(offset + CHUNK_SIZE, bytes.byteLength);
+    let sliceStr = '';
+    for (let i = offset; i < end; i++) {
+      sliceStr += String.fromCharCode(bytes[i]);
+    }
+    parts.push(sliceStr);
+  }
+  return globalThis.btoa(parts.join(''));
+}
+
+/**
  * Decodes a Base64 string into exact raw Uint8Array bytes without UTF-8 string conversion.
  */
 export function decodeBase64ToBytes(base64Input: string): Uint8Array {
@@ -747,6 +776,86 @@ export function attachmentHasBinarySource(attachment: Attachment): boolean {
   return Boolean(
     attachment.pendingUpload ||
       attachment.storagePath ||
+      (attachment.storageMode === 'firestore-chunks' &&
+        typeof attachment.chunkCount === 'number' &&
+        attachment.chunkCount > 0) ||
       (attachment.dataUrl && attachment.dataUrl.trim().length > 0)
   );
 }
+
+export function extractFirebaseErrorCode(err: unknown): string {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string') return code.toLowerCase();
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const match = msg.match(/\b(storage|firestore|auth)\/[a-z0-9-]+\b/i);
+  if (match) return match[0].toLowerCase();
+  if (msg.toLowerCase().includes('permission-denied') || msg.toLowerCase().includes('missing or insufficient permissions')) {
+    return 'permission-denied';
+  }
+  if (msg.toLowerCase().includes('unavailable')) {
+    return 'unavailable';
+  }
+  return '';
+}
+
+export function mapFirestoreAttachmentError(
+  err: unknown,
+  filename?: string
+): AttachmentError {
+  if (err instanceof AttachmentError) return err;
+  const code = extractFirebaseErrorCode(err);
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const lower = `${code} ${rawMessage}`.toLowerCase();
+  const label = filename ? `"${filename}"` : 'dell’allegato';
+
+  if (lower.includes('unauthenticated') || lower.includes('auth/user-token-expired') || lower.includes('auth/id-token-expired')) {
+    return new AttachmentError(
+      'SESSION_EXPIRED',
+      'Sessione scaduta. Effettua nuovamente l’accesso per salvare l’allegato.',
+      err
+    );
+  }
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return new AttachmentError(
+      'UNAUTHORIZED',
+      `Permesso negato su Firestore durante il salvataggio dei metadati ${label}.`,
+      err
+    );
+  }
+  if (lower.includes('resource-exhausted') || lower.includes('quota')) {
+    return new AttachmentError(
+      'QUOTA_EXCEEDED',
+      'Quota Firestore superata durante il salvataggio delle informazioni dell’allegato.',
+      err
+    );
+  }
+  if (
+    lower.includes('unavailable') ||
+    lower.includes('deadline-exceeded') ||
+    lower.includes('offline') ||
+    lower.includes('network') ||
+    lower.includes('failed to fetch')
+  ) {
+    return new AttachmentError(
+      'NETWORK_ERROR',
+      `Connessione assente o instabile: impossibile salvare i metadati ${label} su Firestore.`,
+      err
+    );
+  }
+  if (lower.includes('not-found')) {
+    return new AttachmentError(
+      'NOT_FOUND',
+      'L’attività di destinazione non esiste più su Firestore.',
+      err
+    );
+  }
+
+  return new AttachmentError(
+    'FIRESTORE_SAVE_FAILED',
+    `File caricato ma salvataggio informazioni ${label} su Firestore non riuscito. Nessun allegato incompleto è stato salvato.`,
+    err
+  );
+}
+

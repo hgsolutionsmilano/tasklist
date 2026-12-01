@@ -172,7 +172,8 @@ service cloud.firestore {
           'uid', 'taskId', 'name', 'originalName', 'storageName', 'mimeType',
           'sizeBytes', 'sizeLabel', 'kind', 'storagePath', 'sha256',
           'previewText', 'inlinePreviewDataUrl', 'createdAt', 'uploadedAt',
-          'sharedStorageRef', 'sourceTaskId', 'sourceAttachmentId'
+          'sharedStorageRef', 'sourceTaskId', 'sourceAttachmentId',
+          'storageMode', 'chunkCount'
         ])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.taskId is string && data.taskId == taskId && isValidId(data.taskId)
@@ -186,6 +187,8 @@ service cloud.firestore {
         && (!('sharedStorageRef' in data) || data.sharedStorageRef is bool)
         && (!('sourceTaskId' in data) || data.sourceTaskId == null || isValidId(data.sourceTaskId))
         && (!('sourceAttachmentId' in data) || data.sourceAttachmentId == null || isValidId(data.sourceAttachmentId))
+        && (!('storageMode' in data) || (data.storageMode is string && data.storageMode in ['storage', 'firestore-inline', 'firestore-chunks']))
+        && (!('chunkCount' in data) || data.chunkCount == null || (data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 30))
         && (
           data.storagePath == null
           || (
@@ -218,9 +221,25 @@ service cloud.firestore {
         )
         && (data.sha256 == null || (data.sha256 is string && data.sha256.size() == 64 && data.sha256.matches('^[a-f0-9]{64}$')))
         && isOptionalString(data.previewText, 2000)
-        && isOptionalString(data.inlinePreviewDataUrl, 250000)
+        && isOptionalString(data.inlinePreviewDataUrl, 750000)
         && data.createdAt is timestamp
         && data.uploadedAt is timestamp;
+    }
+
+    function isValidAttachmentChunk(data, uid, taskId, attachmentId) {
+      return data.keys().hasAll([
+          'uid', 'taskId', 'attachmentId', 'index', 'dataBase64', 'byteLength', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'taskId', 'attachmentId', 'index', 'dataBase64', 'byteLength', 'createdAt'
+        ])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.taskId is string && data.taskId == taskId && isValidId(data.taskId)
+        && data.attachmentId is string && data.attachmentId == attachmentId && isValidId(data.attachmentId)
+        && data.index is int && data.index >= 0 && data.index < 30
+        && data.dataBase64 is string && data.dataBase64.size() >= 1 && data.dataBase64.size() <= 720000
+        && data.byteLength is int && data.byteLength >= 1 && data.byteLength <= 524288
+        && data.createdAt is timestamp;
     }
 
     function isValidAttachment(data, uid, taskId, attachmentId) {
@@ -370,6 +389,26 @@ service cloud.firestore {
               !existsAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId))
               || getAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId)).data.attachmentCount == get(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId)).data.attachmentCount - 1
             );
+
+          match /chunks/{chunkId} {
+            allow get: if isVerifiedOwner(uid)
+              && isValidId(taskId)
+              && isValidId(attachmentId)
+              && isValidId(chunkId);
+            allow list: if isVerifiedOwner(uid) && existing().uid == request.auth.uid;
+            allow create: if isVerifiedOwner(uid)
+              && isValidId(taskId)
+              && isValidId(attachmentId)
+              && isValidId(chunkId)
+              && isValidAttachmentChunk(incoming(), uid, taskId, attachmentId)
+              && incoming().createdAt == request.time
+              && existsAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId));
+            allow update: if false;
+            allow delete: if isVerifiedOwner(uid)
+              && isValidId(taskId)
+              && isValidId(attachmentId)
+              && isValidId(chunkId);
+          }
         }
       }
     }

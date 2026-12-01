@@ -309,7 +309,17 @@
         },
         "inlinePreviewDataUrl": {
           "type": "string",
-          "maxLength": 250000
+          "maxLength": 750000
+        },
+        "storageMode": {
+          "type": "string",
+          "enum": ["storage", "firestore-inline", "firestore-chunks"],
+          "maxLength": 24,
+          "description": "Modalità di archiviazione binaria effettiva dell'allegato."
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Numero di chunk binari nella subcollection chunks quando storageMode è firestore-chunks."
         },
         "createdAt": {
           "type": "string",
@@ -336,6 +346,55 @@
         "inlinePreviewDataUrl",
         "createdAt",
         "uploadedAt"
+      ]
+    },
+    "TaskAttachmentChunk": {
+      "title": "TaskAttachmentChunk",
+      "description": "Chunk binario lossless (Base64 di max 512 KB raw) nella subcollection chunks quando Firebase Storage non è attivo.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "attachmentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "index": {
+          "type": "integer"
+        },
+        "dataBase64": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 720000
+        },
+        "byteLength": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "taskId",
+        "attachmentId",
+        "index",
+        "dataBase64",
+        "byteLength",
+        "createdAt"
       ]
     },
     "RecurrenceSeries": {
@@ -384,6 +443,10 @@
     "/users/{uid}/tasks/{taskId}/attachments/{attachmentId}": {
       "schema": { "$ref": "#/entities/TaskAttachment" },
       "description": "Subcollection dedicata agli allegati di ciascuna attività."
+    },
+    "/users/{uid}/tasks/{taskId}/attachments/{attachmentId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/TaskAttachmentChunk" },
+      "description": "Subcollection di chunk binari lossless per allegati archiviati su Firestore."
     },
     "/users/{uid}/recurrenceSeries/{seriesId}": {
       "schema": { "$ref": "#/entities/RecurrenceSeries" },

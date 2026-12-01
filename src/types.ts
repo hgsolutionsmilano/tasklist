@@ -47,13 +47,16 @@ export interface Attachment {
   sizeLabel: string;
   kind: AttachmentKind;
   storagePath?: string;
+  /** Effective binary persistence mode: Firebase Storage, inline Firestore Data URI, or Firestore chunks subcollection */
+  storageMode?: 'storage' | 'firestore-inline' | 'firestore-chunks';
+  chunkCount?: number;
   /** True when this attachment borrows an immutable Storage blob created on an earlier recurring occurrence */
   sharedStorageRef?: boolean;
   sourceTaskId?: string;
   sourceAttachmentId?: string;
   sha256?: string;
   uploadedAt?: string;
-  /** Legacy Data URI / Base64 compatibility field (not used for new Storage uploads) */
+  /** Legacy Data URI / Base64 compatibility field (also used for lossless Firestore inline attachments <= 512 KB) */
   dataUrl?: string;
   previewText?: string;
   /** Transient binary payload kept in memory prior to upload on task creation */

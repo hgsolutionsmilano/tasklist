@@ -1,5 +1,10 @@
 import React from 'react';
-import { prepareAttachmentFile } from '../services/attachmentService';
+import {
+  attachmentUploadManager,
+  isActiveUploadPhase,
+  useUploadJobs,
+} from '../services/attachmentUploadManager';
+import { AddAttachmentWorkflowOptions } from '../services/firestoreService';
 import { Attachment, Task, TaskList } from '../types';
 import {
   cyclePriority,
@@ -10,6 +15,7 @@ import {
 } from '../utils/taskHelpers';
 import { refreshRecurrencePreview } from '../utils/recurrenceEngine';
 import { AttachmentCard } from './AttachmentCard';
+import { AttachmentUploadStatusList } from './AttachmentUploadStatusList';
 import { Icon } from './Icon';
 import { RecurrenceEditor } from './RecurrenceEditor';
 
@@ -22,7 +28,11 @@ interface DesktopInspectorProps {
   onDeleteSeries?: (task: Task) => void;
   onDuplicateTask: (task: Task) => void;
   onPreviewAttachment: (att: Attachment) => void;
-  onAddAttachment: (task: Task, att: Attachment) => Promise<void>;
+  onAddAttachment: (
+    task: Task,
+    att: Attachment,
+    options?: AddAttachmentWorkflowOptions
+  ) => Promise<void>;
   onRemoveAttachment: (task: Task, attId: string) => Promise<void>;
   busyAttachmentId?: string | null;
 }
@@ -49,10 +59,14 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
   const [showMoreMenu, setShowMoreMenu] = React.useState(false);
   const [addingSubtask, setAddingSubtask] = React.useState(false);
   const [subtaskDraft, setSubtaskDraft] = React.useState('');
-  const [uploadingAttachment, setUploadingAttachment] = React.useState(false);
-  const [attachmentError, setAttachmentError] = React.useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = React.useState(false);
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const uploadScopeKey = task ? `task:${task.id}` : null;
+  const uploadJobs = useUploadJobs(uploadScopeKey);
+  const activeUploadCount = uploadJobs.filter((j) =>
+    isActiveUploadPhase(j.phase)
+  ).length;
 
   React.useEffect(() => {
     if (task) {
@@ -65,7 +79,7 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
       setShowMoreMenu(false);
       setAddingSubtask(false);
       setSubtaskDraft('');
-      setAttachmentError(null);
+      setIsDraggingFile(false);
     }
   }, [task?.id]);
 
@@ -119,11 +133,13 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
 
   const handleFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    setAttachmentError(null);
-    setUploadingAttachment(true);
-    try {
-      for (const file of Array.from(fileList)) {
-        const prepared = await prepareAttachmentFile(file);
+    const files = Array.from(fileList);
+    const targetTask = task;
+    await attachmentUploadManager.enqueueTaskFiles(
+      `task:${targetTask.id}`,
+      targetTask.id,
+      files,
+      async (prepared, controls) => {
         const att: Attachment = {
           id: prepared.id,
           name: prepared.originalName,
@@ -136,17 +152,9 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
           sha256: prepared.sha256,
           pendingUpload: prepared,
         };
-        await onAddAttachment(task, att);
+        await onAddAttachment(targetTask, att, controls);
       }
-    } catch (err) {
-      setAttachmentError(
-        err instanceof Error
-          ? err.message
-          : 'Errore durante il caricamento dell’allegato.'
-      );
-    } finally {
-      setUploadingAttachment(false);
-    }
+    );
   };
 
   const handleAddSubtask = (e: React.FormEvent) => {
@@ -547,23 +555,36 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
         </div>
 
         {/* Attachments Section */}
-        <div className="flex flex-col gap-gutter-md">
+        <div
+          className="flex flex-col gap-gutter-md"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDraggingFile(true);
+          }}
+          onDragLeave={() => setIsDraggingFile(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingFile(false);
+            void handleFiles(e.dataTransfer.files);
+          }}
+        >
           <div className="flex items-center justify-between">
             <h3 className="font-title text-title-md text-app-on-surface">
               Allegati ({task.attachments.length})
             </h3>
             <button
               type="button"
-              disabled={uploadingAttachment}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-gutter-xs font-label text-label-lg text-app-primary hover:underline cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-gutter-xs font-label text-label-lg text-app-primary hover:underline cursor-pointer"
             >
               <Icon
-                name={uploadingAttachment ? 'sync' : 'upload_file'}
+                name={activeUploadCount > 0 ? 'sync' : 'upload_file'}
                 size={16}
-                className={uploadingAttachment ? 'animate-spin' : undefined}
+                className={activeUploadCount > 0 ? 'animate-spin' : undefined}
               />
-              {uploadingAttachment ? 'Caricamento...' : 'Allega file'}
+              {activeUploadCount > 0
+                ? `Allega (${activeUploadCount} in corso)`
+                : 'Allega file'}
             </button>
             <input
               ref={fileInputRef}
@@ -577,24 +598,25 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
             />
           </div>
 
-          {attachmentError && (
-            <p
-              role="alert"
-              className="px-gutter-md py-gutter-xs rounded border border-app-error/40 bg-app-error-container/20 font-body text-label-md text-app-error"
-            >
-              {attachmentError}
-            </p>
-          )}
+          <AttachmentUploadStatusList
+            jobs={uploadJobs}
+            compact
+            onCancel={(jobId) => attachmentUploadManager.cancelJob(jobId)}
+            onRetry={(jobId) => attachmentUploadManager.retryJob(jobId)}
+            onDismiss={(jobId) => attachmentUploadManager.dismissJob(jobId)}
+          />
 
           {task.attachments.length === 0 ? (
             <div
-              onClick={() => {
-                if (!uploadingAttachment) fileInputRef.current?.click();
-              }}
-              className="p-gutter-md rounded border border-dashed border-app-outline-variant bg-app-surface-container-low/50 text-center cursor-pointer hover:border-app-primary transition-colors"
+              onClick={() => fileInputRef.current?.click()}
+              className={`p-gutter-md rounded border border-dashed text-center cursor-pointer transition-colors ${
+                isDraggingFile
+                  ? 'border-app-primary bg-app-primary-container/20'
+                  : 'border-app-outline-variant bg-app-surface-container-low/50 hover:border-app-primary'
+              }`}
             >
               <p className="font-label text-label-md text-app-on-surface-variant">
-                Nessun allegato. Clicca per aggiungere un file.
+                Nessun allegato. Clicca o trascina qui un file.
               </p>
             </div>
           ) : (

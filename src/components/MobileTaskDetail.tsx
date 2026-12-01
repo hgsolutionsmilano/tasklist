@@ -1,5 +1,10 @@
 import React from 'react';
-import { prepareAttachmentFile } from '../services/attachmentService';
+import {
+  attachmentUploadManager,
+  isActiveUploadPhase,
+  useUploadJobs,
+} from '../services/attachmentUploadManager';
+import { AddAttachmentWorkflowOptions } from '../services/firestoreService';
 import { Attachment, Task, TaskList } from '../types';
 import {
   cyclePriority,
@@ -8,6 +13,7 @@ import {
   getPriorityMeta,
 } from '../utils/taskHelpers';
 import { AttachmentCard } from './AttachmentCard';
+import { AttachmentUploadStatusList } from './AttachmentUploadStatusList';
 import { Icon } from './Icon';
 import { RecurrenceEditor } from './RecurrenceEditor';
 
@@ -21,7 +27,11 @@ interface MobileTaskDetailProps {
   onDeleteTask: (taskId: string) => void;
   onDeleteSeries?: (task: Task) => void;
   onPreviewAttachment: (att: Attachment) => void;
-  onAddAttachment: (task: Task, att: Attachment) => Promise<void>;
+  onAddAttachment: (
+    task: Task,
+    att: Attachment,
+    options?: AddAttachmentWorkflowOptions
+  ) => Promise<void>;
   onRemoveAttachment: (task: Task, attId: string) => Promise<void>;
   busyAttachmentId?: string | null;
 }
@@ -45,14 +55,15 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
   const [subtaskDraft, setSubtaskDraft] = React.useState('');
   const [showMoreMenu, setShowMoreMenu] = React.useState(false);
   const [notesDraft, setNotesDraft] = React.useState(task.notes);
-  const [uploadingAttachment, setUploadingAttachment] = React.useState(false);
-  const [attachmentError, setAttachmentError] = React.useState<string | null>(null);
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const uploadJobs = useUploadJobs(`task:${task.id}`);
+  const activeUploadCount = uploadJobs.filter((j) =>
+    isActiveUploadPhase(j.phase)
+  ).length;
 
   React.useEffect(() => {
     setNotesDraft(task.notes);
-    setAttachmentError(null);
   }, [task.id, task.notes]);
 
   const currentList = lists.find((l) => l.id === task.listId) ?? null;
@@ -62,11 +73,13 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
 
   const handleFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    setAttachmentError(null);
-    setUploadingAttachment(true);
-    try {
-      for (const file of Array.from(fileList)) {
-        const prepared = await prepareAttachmentFile(file);
+    const files = Array.from(fileList);
+    const targetTask = task;
+    await attachmentUploadManager.enqueueTaskFiles(
+      `task:${targetTask.id}`,
+      targetTask.id,
+      files,
+      async (prepared, controls) => {
         const att: Attachment = {
           id: prepared.id,
           name: prepared.originalName,
@@ -79,17 +92,9 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
           sha256: prepared.sha256,
           pendingUpload: prepared,
         };
-        await onAddAttachment(task, att);
+        await onAddAttachment(targetTask, att, controls);
       }
-    } catch (err) {
-      setAttachmentError(
-        err instanceof Error
-          ? err.message
-          : 'Errore durante il caricamento dell’allegato.'
-      );
-    } finally {
-      setUploadingAttachment(false);
-    }
+    );
   };
 
   const handleAddSubtask = (e: React.FormEvent) => {
@@ -369,16 +374,17 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
             </h2>
             <button
               type="button"
-              disabled={uploadingAttachment}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-gutter-xs font-label text-label-lg text-app-primary disabled:opacity-50"
+              className="inline-flex items-center gap-gutter-xs font-label text-label-lg text-app-primary"
             >
               <Icon
-                name={uploadingAttachment ? 'sync' : 'upload_file'}
+                name={activeUploadCount > 0 ? 'sync' : 'upload_file'}
                 size={18}
-                className={uploadingAttachment ? 'animate-spin' : undefined}
+                className={activeUploadCount > 0 ? 'animate-spin' : undefined}
               />
-              {uploadingAttachment ? 'Caricamento...' : 'Allega file'}
+              {activeUploadCount > 0
+                ? `Allega (${activeUploadCount} in corso)`
+                : 'Allega file'}
             </button>
             <input
               ref={fileInputRef}
@@ -392,14 +398,13 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
             />
           </div>
 
-          {attachmentError && (
-            <p
-              role="alert"
-              className="px-gutter-md py-gutter-xs rounded border border-app-error/40 bg-app-error-container/20 font-body text-label-md text-app-error"
-            >
-              {attachmentError}
-            </p>
-          )}
+          <AttachmentUploadStatusList
+            jobs={uploadJobs}
+            compact
+            onCancel={(jobId) => attachmentUploadManager.cancelJob(jobId)}
+            onRetry={(jobId) => attachmentUploadManager.retryJob(jobId)}
+            onDismiss={(jobId) => attachmentUploadManager.dismissJob(jobId)}
+          />
 
           <div className="flex flex-col gap-gutter-sm">
             {task.attachments.map((att) => (

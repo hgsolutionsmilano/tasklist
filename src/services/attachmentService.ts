@@ -1,18 +1,32 @@
 import {
+  collection,
+  getDocs,
+  query,
+  where,
+} from 'firebase/firestore';
+import {
   deleteObject,
   getBytes,
+  getDownloadURL,
   getMetadata,
   ref,
-  uploadBytes,
+  uploadBytesResumable,
+  UploadTaskSnapshot,
 } from 'firebase/storage';
-import { storage } from '../firebase';
+import { auth, db, storage } from '../firebase';
 import { Attachment, PreparedAttachment } from '../types';
 import {
   AttachmentError,
   attachmentHasBinarySource,
   AttachmentPreviewStrategy,
   computeSha256Hex,
+  decodeBase64ToBytes,
   decodeLegacyPayloadToBytes,
+  encodeBytesToBase64,
+  extractFirebaseErrorCode,
+  FIRESTORE_CHUNK_SIZE_BYTES,
+  FIRESTORE_CHUNKS_MAX_BYTES,
+  FIRESTORE_INLINE_MAX_BYTES,
   getPreviewStrategy,
   inferMimeTypeFromFilename,
   logAttachmentEvent,
@@ -25,6 +39,21 @@ export interface StorageObjectMetadata {
   size: number;
   contentType?: string;
   customMetadata?: Record<string, string>;
+  downloadUrl?: string;
+}
+
+export interface UploadProgressInfo {
+  bytesTransferred: number;
+  totalBytes: number;
+  /** Real percentage 0-100 when totalBytes > 0, or null when progress is indeterminate */
+  progressPct: number | null;
+  state: 'running' | 'paused';
+}
+
+export interface UploadControlOptions {
+  onProgress?: (progress: UploadProgressInfo) => void;
+  signal?: AbortSignal;
+  onCancelHandle?: (cancel: () => void) => void;
 }
 
 export interface StorageDriver {
@@ -34,14 +63,198 @@ export interface StorageDriver {
     metadata: {
       contentType: string;
       customMetadata?: Record<string, string>;
-    }
+    },
+    options?: UploadControlOptions
   ): Promise<StorageObjectMetadata>;
   getBytes(path: string): Promise<Uint8Array>;
   getMetadata(path: string): Promise<StorageObjectMetadata>;
+  getDownloadUrl?(path: string): Promise<string>;
   deleteObject(path: string): Promise<void>;
 }
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+const storageBucketAvailabilityCache = new Map<string, boolean>();
+
+export function resetStorageBucketAvailabilityCache(): void {
+  storageBucketAvailabilityCache.clear();
+}
+
+/**
+ * Probes whether the configured Firebase Storage bucket actually exists (returns HTTP != 404).
+ * Caches definite results (404 -> false, 200/401/403 -> true) for the session to avoid
+ * waiting 25 seconds for uploadBytesResumable retry exhaustion on unprovisioned projects.
+ */
+export async function checkStorageBucketAvailable(
+  bucketName: string | undefined = storage.app.options.storageBucket,
+  fetchFn: typeof fetch | undefined = typeof globalThis.fetch === 'function'
+    ? globalThis.fetch.bind(globalThis)
+    : undefined
+): Promise<boolean> {
+  if (!bucketName) return false;
+  const cached = storageBucketAvailabilityCache.get(bucketName);
+  if (cached !== undefined) {
+    return cached;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new AttachmentError(
+      'NETWORK_ERROR',
+      'Connessione Internet assente: impossibile verificare lo stato dell’archivio allegati.'
+    );
+  }
+  if (!fetchFn) {
+    return true;
+  }
+
+  const controller =
+    typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+  const timer =
+    controller && typeof globalThis.setTimeout === 'function'
+      ? globalThis.setTimeout(() => controller.abort(), 4500)
+      : undefined;
+
+  try {
+    const endpoint = `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(
+      bucketName
+    )}/o?maxResults=1`;
+    const response = await fetchFn(endpoint, {
+      method: 'GET',
+      signal: controller?.signal,
+    });
+    if (response.status === 404) {
+      storageBucketAvailabilityCache.set(bucketName, false);
+      return false;
+    }
+    if (response.ok || response.status === 401 || response.status === 403) {
+      storageBucketAvailabilityCache.set(bucketName, true);
+      return true;
+    }
+    return true;
+  } catch {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new AttachmentError(
+        'NETWORK_ERROR',
+        'Connessione Internet assente: impossibile caricare l’allegato.'
+      );
+    }
+    return true;
+  } finally {
+    if (timer !== undefined) {
+      globalThis.clearTimeout(timer);
+    }
+  }
+}
+
+export interface FirestoreChunkRecord {
+  id: string;
+  index: number;
+  dataBase64: string;
+  byteLength: number;
+}
+
+export interface FirestoreBinaryStore {
+  readAttachmentChunks(
+    uid: string,
+    taskId: string,
+    attachmentId: string
+  ): Promise<FirestoreChunkRecord[]>;
+}
+
+export const defaultFirestoreBinaryStore: FirestoreBinaryStore = {
+  async readAttachmentChunks(uid, taskId, attachmentId) {
+    const snap = await getDocs(
+      query(
+        collection(
+          db,
+          'users',
+          uid,
+          'tasks',
+          taskId,
+          'attachments',
+          attachmentId,
+          'chunks'
+        ),
+        where('uid', '==', uid)
+      )
+    );
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        index: Number(data.index ?? 0),
+        dataBase64: String(data.dataBase64 ?? ''),
+        byteLength: Number(data.byteLength ?? 0),
+      };
+    });
+  },
+};
+
+export function buildFirestoreInlineAttachment(
+  uid: string,
+  taskId: string,
+  prepared: PreparedAttachment
+): Attachment {
+  if (prepared.bytes.byteLength > FIRESTORE_INLINE_MAX_BYTES) {
+    throw new AttachmentError(
+      'FILE_TOO_LARGE',
+      'File troppo grande per l’archiviazione inline su Firestore.'
+    );
+  }
+  const base64 = encodeBytesToBase64(prepared.bytes);
+  const dataUrl = `data:${prepared.mimeType};base64,${base64}`;
+  return {
+    id: prepared.id,
+    uid,
+    taskId,
+    name: prepared.originalName,
+    originalName: prepared.originalName,
+    storageName: prepared.storageName,
+    mimeType: prepared.mimeType,
+    sizeBytes: prepared.sizeBytes,
+    sizeLabel: prepared.sizeLabel,
+    kind: prepared.kind,
+    storageMode: 'firestore-inline',
+    sha256: prepared.sha256,
+    dataUrl,
+    uploadedAt: new Date().toISOString(),
+  };
+}
+
+export function splitBytesForFirestoreChunks(
+  bytes: Uint8Array
+): Array<{ chunkId: string; index: number; dataBase64: string; byteLength: number }> {
+  if (bytes.byteLength === 0) {
+    throw new AttachmentError('EMPTY_FILE', 'Il file selezionato è vuoto.');
+  }
+  if (bytes.byteLength > FIRESTORE_CHUNKS_MAX_BYTES) {
+    throw new AttachmentError(
+      'FILE_TOO_LARGE',
+      'Firebase Storage non è attivo su questo progetto: gli allegati salvati su Firestore supportano fino a 10 MB per file.'
+    );
+  }
+
+  const chunks: Array<{
+    chunkId: string;
+    index: number;
+    dataBase64: string;
+    byteLength: number;
+  }> = [];
+  let index = 0;
+  for (let offset = 0; offset < bytes.byteLength; offset += FIRESTORE_CHUNK_SIZE_BYTES) {
+    const slice = bytes.subarray(
+      offset,
+      Math.min(offset + FIRESTORE_CHUNK_SIZE_BYTES, bytes.byteLength)
+    );
+    chunks.push({
+      chunkId: `chunk_${String(index).padStart(4, '0')}`,
+      index,
+      dataBase64: encodeBytesToBase64(slice),
+      byteLength: slice.byteLength,
+    });
+    index += 1;
+  }
+  return chunks;
+}
 
 export function makeAttachmentId(): string {
   const rand =
@@ -73,17 +286,175 @@ export function buildStorageObjectPath(
 }
 
 export const firebaseStorageDriver: StorageDriver = {
-  async uploadBytes(path, bytes, metadata) {
+  uploadBytes(path, bytes, metadata, options) {
+    if (options?.signal?.aborted) {
+      return Promise.reject(
+        new AttachmentError('CANCELED', 'Caricamento allegato annullato.')
+      );
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return Promise.reject(
+        new AttachmentError(
+          'NETWORK_ERROR',
+          'Connessione Internet assente: impossibile caricare l’allegato.'
+        )
+      );
+    }
+
     const storageRef = ref(storage, path);
-    const result = await uploadBytes(storageRef, bytes, {
+    const uploadTask = uploadBytesResumable(storageRef, bytes, {
       contentType: metadata.contentType,
       customMetadata: metadata.customMetadata,
     });
-    return {
-      size: result.metadata.size,
-      contentType: result.metadata.contentType,
-      customMetadata: result.metadata.customMetadata,
-    };
+
+    return new Promise<StorageObjectMetadata>((resolve, reject) => {
+      let settled = false;
+      let canceledByClient = false;
+      let offlineAborted = false;
+      let unsubscribeTask: (() => void) | null = null;
+
+      const handleAbort = () => {
+        if (settled) return;
+        canceledByClient = true;
+        const canceledNow = uploadTask.cancel();
+        if (!canceledNow) {
+          rejectOnce(
+            new AttachmentError('CANCELED', 'Caricamento allegato annullato.')
+          );
+        }
+      };
+
+      const handleOffline = () => {
+        if (settled) return;
+        offlineAborted = true;
+        uploadTask.cancel();
+        rejectOnce(
+          new AttachmentError(
+            'NETWORK_ERROR',
+            'Connessione di rete interrotta durante il caricamento dell’allegato.'
+          )
+        );
+      };
+
+      const cleanup = () => {
+        if (unsubscribeTask) {
+          try {
+            unsubscribeTask();
+          } catch {
+            // Ignore unsubscribe error
+          }
+          unsubscribeTask = null;
+        }
+        options?.signal?.removeEventListener('abort', handleAbort);
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('offline', handleOffline);
+        }
+      };
+
+      const resolveOnce = (value: StorageObjectMetadata) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+
+      const rejectOnce = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      options?.onCancelHandle?.(handleAbort);
+      if (options?.signal) {
+        if (options.signal.aborted) {
+          handleAbort();
+          return;
+        }
+        options.signal.addEventListener('abort', handleAbort, { once: true });
+      }
+      if (typeof window !== 'undefined') {
+        window.addEventListener('offline', handleOffline);
+      }
+
+      unsubscribeTask = uploadTask.on(
+        'state_changed',
+        (snapshot: UploadTaskSnapshot) => {
+          if (settled) return;
+          const totalBytes = snapshot.totalBytes || bytes.byteLength;
+          const progressPct =
+            totalBytes > 0
+              ? Math.min(
+                  100,
+                  Math.round((snapshot.bytesTransferred / totalBytes) * 100)
+                )
+              : null;
+
+          options?.onProgress?.({
+            bytesTransferred: snapshot.bytesTransferred,
+            totalBytes,
+            progressPct,
+            state: snapshot.state === 'paused' ? 'paused' : 'running',
+          });
+
+          if (
+            snapshot.state === 'paused' &&
+            typeof navigator !== 'undefined' &&
+            navigator.onLine === false
+          ) {
+            handleOffline();
+          }
+        },
+        (error) => {
+          if (offlineAborted) {
+            rejectOnce(
+              new AttachmentError(
+                'NETWORK_ERROR',
+                'Connessione di rete interrotta durante il caricamento dell’allegato.',
+                error
+              )
+            );
+            return;
+          }
+          if (canceledByClient || options?.signal?.aborted) {
+            rejectOnce(
+              new AttachmentError(
+                'CANCELED',
+                'Caricamento allegato annullato.',
+                error
+              )
+            );
+            return;
+          }
+          rejectOnce(error);
+        },
+        () => {
+          void (async () => {
+            if (canceledByClient || options?.signal?.aborted) {
+              await deleteObject(storageRef).catch(() => undefined);
+              rejectOnce(
+                new AttachmentError('CANCELED', 'Caricamento allegato annullato.')
+              );
+              return;
+            }
+            try {
+              const [meta, downloadUrl] = await Promise.all([
+                getMetadata(storageRef),
+                getDownloadURL(storageRef),
+              ]);
+              resolveOnce({
+                size: meta.size,
+                contentType: meta.contentType,
+                customMetadata: meta.customMetadata,
+                downloadUrl,
+              });
+            } catch (verifyErr) {
+              rejectOnce(verifyErr);
+            }
+          })();
+        }
+      );
+    });
   },
   async getBytes(path) {
     const storageRef = ref(storage, path);
@@ -99,33 +470,58 @@ export const firebaseStorageDriver: StorageDriver = {
       customMetadata: meta.customMetadata,
     };
   },
+  async getDownloadUrl(path) {
+    const storageRef = ref(storage, path);
+    return getDownloadURL(storageRef);
+  },
   async deleteObject(path) {
     const storageRef = ref(storage, path);
     await deleteObject(storageRef);
   },
 };
 
-function mapStorageError(
+export function mapStorageError(
   err: unknown,
   fallbackMessage: string
 ): AttachmentError {
   if (err instanceof AttachmentError) return err;
 
-  const rawCode =
-    typeof err === 'object' && err !== null && 'code' in err
-      ? String((err as { code?: unknown }).code ?? '')
-      : '';
+  const rawCode = extractFirebaseErrorCode(err);
   const rawMessage = err instanceof Error ? err.message : String(err);
   const lower = `${rawCode} ${rawMessage}`.toLowerCase();
 
+  if (lower.includes('storage/canceled') || lower.includes('abort')) {
+    return new AttachmentError(
+      'CANCELED',
+      'Caricamento allegato annullato.',
+      err
+    );
+  }
+  if (
+    lower.includes('storage/unauthenticated') ||
+    lower.includes('auth/user-token-expired') ||
+    lower.includes('auth/id-token-expired')
+  ) {
+    return new AttachmentError(
+      'SESSION_EXPIRED',
+      'Sessione scaduta. Effettua nuovamente il login con Google prima di caricare allegati.',
+      err
+    );
+  }
   if (
     lower.includes('storage/unauthorized') ||
-    lower.includes('storage/unauthenticated') ||
     lower.includes('permission')
   ) {
     return new AttachmentError(
       'UNAUTHORIZED',
       'Accesso non autorizzato all’archivio allegati. Verifica il login o le regole di Firebase Storage.',
+      err
+    );
+  }
+  if (lower.includes('storage/quota-exceeded')) {
+    return new AttachmentError(
+      'QUOTA_EXCEEDED',
+      'Spazio disponibile su Firebase Storage esaurito. Libera spazio o verifica il piano del progetto.',
       err
     );
   }
@@ -139,7 +535,8 @@ function mapStorageError(
   if (
     lower.includes('storage/bucket-not-found') ||
     lower.includes('storage/project-not-found') ||
-    lower.includes('no-default-bucket')
+    lower.includes('no-default-bucket') ||
+    lower.includes('bucket not found')
   ) {
     return new AttachmentError(
       'STORAGE_UNAVAILABLE',
@@ -149,14 +546,20 @@ function mapStorageError(
   }
   if (
     lower.includes('storage/retry-limit-exceeded') ||
-    lower.includes('storage/canceled') ||
     lower.includes('network') ||
     lower.includes('failed to fetch') ||
     lower.includes('offline')
   ) {
     return new AttachmentError(
       'NETWORK_ERROR',
-      'Errore di rete durante il trasferimento dell’allegato. Riprova tra poco.',
+      'Errore di rete o timeout durante il trasferimento dell’allegato. Verifica la connessione e riprova.',
+      err
+    );
+  }
+  if (lower.includes('storage/unknown')) {
+    return new AttachmentError(
+      'STORAGE_UNAVAILABLE',
+      'Errore imprevisto di Firebase Storage durante il caricamento. Riprova tra poco.',
       err
     );
   }
@@ -243,19 +646,46 @@ export async function prepareAttachmentFile(
 }
 
 /**
- * Uploads exact binary bytes to Firebase Storage and verifies upload completion
- * before returning the Firestore-ready Attachment metadata object.
+ * Uploads exact binary bytes to Firebase Storage using resumable upload, tracks real
+ * byte progress & cancellation, and verifies completion before returning Firestore metadata.
  */
 export async function uploadPreparedAttachment(
   uid: string,
   taskId: string,
   prepared: PreparedAttachment,
-  driver: StorageDriver = firebaseStorageDriver
+  driver: StorageDriver = firebaseStorageDriver,
+  options?: UploadControlOptions
 ): Promise<Attachment> {
   if (!uid || !VALID_ID_REGEX.test(uid)) {
     throw new AttachmentError(
       'UNAUTHORIZED',
       'Utente non autenticato o non autorizzato al caricamento.'
+    );
+  }
+
+  if (driver === firebaseStorageDriver) {
+    const currentUser = auth.currentUser;
+    if (!currentUser || currentUser.uid !== uid) {
+      throw new AttachmentError(
+        'SESSION_EXPIRED',
+        'Sessione scaduta. Effettua nuovamente il login con Google.'
+      );
+    }
+    if (!currentUser.emailVerified) {
+      throw new AttachmentError(
+        'UNAUTHORIZED',
+        'Account email non verificato: impossibile caricare allegati.'
+      );
+    }
+  }
+
+  if (options?.signal?.aborted) {
+    throw new AttachmentError('CANCELED', 'Caricamento allegato annullato.');
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new AttachmentError(
+      'NETWORK_ERROR',
+      'Connessione Internet assente: impossibile caricare l’allegato.'
     );
   }
 
@@ -267,16 +697,26 @@ export async function uploadPreparedAttachment(
   );
 
   try {
-    const uploadedMeta = await driver.uploadBytes(storagePath, prepared.bytes, {
-      contentType: prepared.mimeType,
-      customMetadata: {
-        ownerUid: uid,
-        taskId,
-        attachmentId: prepared.id,
-        originalName: prepared.originalName,
-        sha256: prepared.sha256,
+    const uploadedMeta = await driver.uploadBytes(
+      storagePath,
+      prepared.bytes,
+      {
+        contentType: prepared.mimeType,
+        customMetadata: {
+          ownerUid: uid,
+          taskId,
+          attachmentId: prepared.id,
+          originalName: prepared.originalName,
+          sha256: prepared.sha256,
+        },
       },
-    });
+      options
+    );
+
+    if (options?.signal?.aborted) {
+      await driver.deleteObject(storagePath).catch(() => undefined);
+      throw new AttachmentError('CANCELED', 'Caricamento allegato annullato.');
+    }
 
     // Verify completed upload size against local byte count
     const verifiedMeta =
@@ -315,21 +755,24 @@ export async function uploadPreparedAttachment(
       sizeLabel: prepared.sizeLabel,
       kind: prepared.kind,
       storagePath,
+      storageMode: 'storage',
       sha256: prepared.sha256,
       uploadedAt,
     };
   } catch (err) {
+    const rawCode = extractFirebaseErrorCode(err) || undefined;
     const mapped = mapStorageError(
       err,
       `Impossibile caricare l’allegato "${prepared.originalName}".`
     );
     logAttachmentEvent({
       attachmentId: prepared.id,
-      operation: 'upload',
+      operation: mapped.code === 'CANCELED' ? 'cancel' : 'upload',
       sizeBytes: prepared.sizeBytes,
       mimeType: prepared.mimeType,
-      outcome: 'error',
+      outcome: mapped.code === 'CANCELED' ? 'blocked' : 'error',
       errorCode: mapped.code,
+      rawCode,
       errorMessage: mapped.message,
     });
     throw mapped;
@@ -388,18 +831,19 @@ export interface RetrievedAttachmentBinary {
   originalName: string;
   sizeBytes: number;
   sha256: string;
-  source: 'memory' | 'storage' | 'legacy-data-uri';
+  source: 'memory' | 'storage' | 'firestore-chunks' | 'legacy-data-uri';
 }
 
 /**
  * Retrieves exact original binary bytes for an attachment, enforcing ownership,
  * storage path confinement, non-empty verification, and SHA-256 integrity checks.
- * Preserves full backwards compatibility with legacy Base64 / Data URI attachments.
+ * Supports Firebase Storage, Firestore chunked subcollections, and inline/legacy Data URIs.
  */
 export async function fetchAttachmentBytes(
   attachment: Attachment,
   currentUid: string,
-  driver: StorageDriver = firebaseStorageDriver
+  driver: StorageDriver = firebaseStorageDriver,
+  chunkStore: FirestoreBinaryStore = defaultFirestoreBinaryStore
 ): Promise<RetrievedAttachmentBinary> {
   if (!currentUid || !VALID_ID_REGEX.test(currentUid)) {
     throw new AttachmentError(
@@ -530,6 +974,7 @@ export async function fetchAttachmentBytes(
         source: 'storage',
       };
     } catch (err) {
+      const rawCode = extractFirebaseErrorCode(err) || undefined;
       const mapped = mapStorageError(
         err,
         `Impossibile recuperare il file "${originalName}".`
@@ -541,13 +986,111 @@ export async function fetchAttachmentBytes(
         mimeType: attachment.mimeType,
         outcome: 'error',
         errorCode: mapped.code,
+        rawCode,
         errorMessage: mapped.message,
       });
       throw mapped;
     }
   }
 
-  // 3. Backwards compatibility: legacy Firestore Base64 / Data URI attachments
+  // 2b. Firestore chunked subcollection binary retrieval
+  if (
+    attachment.storageMode === 'firestore-chunks' &&
+    typeof attachment.chunkCount === 'number' &&
+    attachment.chunkCount > 0
+  ) {
+    const sourceTaskId =
+      attachment.sharedStorageRef && attachment.sourceTaskId
+        ? attachment.sourceTaskId
+        : attachment.taskId;
+    const sourceAttachmentId =
+      attachment.sharedStorageRef && attachment.sourceAttachmentId
+        ? attachment.sourceAttachmentId
+        : attachment.id;
+
+    if (!sourceTaskId || !sourceAttachmentId) {
+      throw new AttachmentError(
+        'NOT_FOUND',
+        'Riferimento ai frammenti binari dell’allegato mancante.'
+      );
+    }
+
+    const chunks = await chunkStore.readAttachmentChunks(
+      currentUid,
+      sourceTaskId,
+      sourceAttachmentId
+    );
+    if (chunks.length !== attachment.chunkCount) {
+      throw new AttachmentError(
+        'CORRUPTED_INTEGRITY',
+        `Frammenti allegato incompleti (${chunks.length}/${attachment.chunkCount}).`
+      );
+    }
+
+    chunks.sort((a, b) => a.index - b.index);
+    const decodedParts: Uint8Array[] = [];
+    let totalBytes = 0;
+
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      if (chunk.index !== i) {
+        throw new AttachmentError(
+          'CORRUPTED_INTEGRITY',
+          'Ordine dei frammenti dell’allegato non valido.'
+        );
+      }
+      const partBytes = decodeBase64ToBytes(chunk.dataBase64);
+      if (partBytes.byteLength !== chunk.byteLength) {
+        throw new AttachmentError(
+          'CORRUPTED_INTEGRITY',
+          'Dimensione di un frammento dell’allegato non coerente.'
+        );
+      }
+      decodedParts.push(partBytes);
+      totalBytes += partBytes.byteLength;
+    }
+
+    if (totalBytes === 0) {
+      throw new AttachmentError('EMPTY_FILE', 'Il file ricostruito risulta vuoto.');
+    }
+    if (
+      typeof attachment.sizeBytes === 'number' &&
+      attachment.sizeBytes > 0 &&
+      totalBytes !== attachment.sizeBytes
+    ) {
+      throw new AttachmentError(
+        'CORRUPTED_INTEGRITY',
+        'La dimensione del file ricostruito non corrisponde ai metadati su Firestore.'
+      );
+    }
+
+    const assembled = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const part of decodedParts) {
+      assembled.set(part, offset);
+      offset += part.byteLength;
+    }
+
+    const actualSha256 = await computeSha256Hex(assembled);
+    if (attachment.sha256 && actualSha256 !== attachment.sha256) {
+      throw new AttachmentError(
+        'CORRUPTED_INTEGRITY',
+        'Controllo SHA-256 fallito: il contenuto del file ricostruito risulta alterato.'
+      );
+    }
+
+    return {
+      bytes: assembled,
+      mimeType:
+        attachment.mimeType || inferMimeTypeFromFilename(originalName),
+      originalName,
+      sizeBytes: assembled.byteLength,
+      sha256: actualSha256,
+      source: 'firestore-chunks',
+    };
+  }
+
+  // 3. Inline Firestore binary Data URI & backwards compatibility with legacy Base64 payloads
   if (attachment.dataUrl && attachment.dataUrl.trim().length > 0) {
     try {
       const { bytes, mimeType } = decodeLegacyPayloadToBytes(attachment);

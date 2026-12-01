@@ -2,6 +2,7 @@ import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/aut
 import { collection, getDocs, query, where } from 'firebase/firestore';
 import React from 'react';
 import { AttachmentPreviewModal } from './components/AttachmentPreviewModal';
+import { AttachmentUploadStatusList } from './components/AttachmentUploadStatusList';
 import { AuthGateScreen } from './components/AuthGateScreen';
 import { CompletedTasksSection } from './components/CompletedTasksSection';
 import { DesktopInspector } from './components/DesktopInspector';
@@ -24,9 +25,15 @@ import {
   prepareAttachmentFile,
 } from './services/attachmentService';
 import {
+  attachmentUploadManager,
+  useUploadJobs,
+} from './services/attachmentUploadManager';
+import {
   addAttachmentToTaskInFirestore,
+  AddAttachmentWorkflowOptions,
   createTaskListInFirestore,
   createTaskWithAttachments,
+  CreateTaskUploadOptions,
   deleteRecurringSeriesInFirestore,
   deleteTaskWithAttachmentsInFirestore,
   ensureUserProvisioned,
@@ -144,7 +151,10 @@ export default function App() {
   );
   const [inlineAttachments, setInlineAttachments] = React.useState<Attachment[]>([]);
   const [showInlineRecurrenceMenu, setShowInlineRecurrenceMenu] = React.useState(false);
+  const [inlineSubmitting, setInlineSubmitting] = React.useState(false);
   const inlineFileInputRef = React.useRef<HTMLInputElement>(null);
+  const inlineAbortRef = React.useRef<AbortController | null>(null);
+  const inlineUploadJobs = useUploadJobs('inline-add');
 
   // Modals & attachment activity state
   const [desktopModalOpen, setDesktopModalOpen] = React.useState(false);
@@ -212,6 +222,9 @@ export default function App() {
         setPendingWriteTaskIds(new Set());
         setOfflinePendingTaskIds([]);
         setSyncReady(false);
+        for (const job of attachmentUploadManager.getJobs()) {
+          attachmentUploadManager.clearScope(job.scopeKey, true);
+        }
       } else {
         setCollapsedViews(readLocalCollapsedViews(firebaseUser.uid));
         try {
@@ -461,18 +474,28 @@ export default function App() {
   };
 
   // CRUD handlers backed by Firestore & Firebase Storage
-  const handleCreateTask = async (input: Omit<Task, 'id' | 'createdAtLabel'>) => {
-    if (!user) return;
+  const handleCreateTask = async (
+    input: Omit<Task, 'id' | 'createdAtLabel'>,
+    options?: CreateTaskUploadOptions
+  ) => {
+    if (!user) {
+      const sessionErr = new AttachmentError(
+        'SESSION_EXPIRED',
+        'Sessione scaduta. Effettua nuovamente il login con Google.'
+      );
+      showToast(sessionErr.message);
+      throw sessionErr;
+    }
     try {
-      const id = await createTaskWithAttachments(user.uid, input);
+      const id = await createTaskWithAttachments(user.uid, input, options);
       setSelectedTaskId(id);
       showToast(`Attività "${input.title}" aggiunta`);
     } catch (err) {
-      if (err instanceof AttachmentError) {
-        showToast(err.message);
-        throw err;
-      }
-      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Impossibile creare l’attività o caricare gli allegati.';
+      showToast(message);
       throw err;
     }
   };
@@ -646,17 +669,32 @@ export default function App() {
     setPreviewAttachment(att);
   };
 
-  const handleAddAttachment = async (task: Task, att: Attachment) => {
-    if (!user) return;
+  const handleAddAttachment = async (
+    task: Task,
+    att: Attachment,
+    options?: AddAttachmentWorkflowOptions
+  ) => {
+    if (!user) {
+      const sessionErr = new AttachmentError(
+        'SESSION_EXPIRED',
+        'Sessione scaduta. Effettua nuovamente il login con Google.'
+      );
+      showToast(sessionErr.message);
+      throw sessionErr;
+    }
     try {
-      await addAttachmentToTaskInFirestore(user.uid, task, att);
+      await addAttachmentToTaskInFirestore(user.uid, task, att, options);
       showToast(`Allegato "${att.originalName ?? att.name}" aggiunto`);
     } catch (err) {
-      if (err instanceof AttachmentError) {
-        showToast(err.message);
+      if (err instanceof AttachmentError && err.code === 'CANCELED') {
+        showToast('Caricamento allegato annullato');
         throw err;
       }
-      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+      showToast(
+        err instanceof Error
+          ? err.message
+          : `Impossibile caricare "${att.originalName ?? att.name}".`
+      );
       throw err;
     }
   };
@@ -691,6 +729,7 @@ export default function App() {
 
   const handleInlineAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (inlineSubmitting) return;
     const raw = inlineTitle.trim();
     if (!raw) return;
 
@@ -710,25 +749,50 @@ export default function App() {
         ? inlineRecurrence
         : detected ?? buildRecurrenceLabel('none');
 
-    try {
-      await handleCreateTask({
-        title: cleanedTitle || raw,
-        notes: '',
-        completed: false,
-        dueDate: defaultDueDate,
-        listId: defaultListId,
-        priority: 'none',
-        recurrence: finalRecurrence,
-        subtasks: [],
-        attachments: inlineAttachments,
-      });
+    setInlineSubmitting(true);
+    const controller = new AbortController();
+    inlineAbortRef.current = controller;
+    const batch = attachmentUploadManager.beginExternalUploadBatch(
+      'inline-add',
+      inlineAttachments,
+      () => controller.abort()
+    );
 
+    try {
+      await handleCreateTask(
+        {
+          title: cleanedTitle || raw,
+          notes: '',
+          completed: false,
+          dueDate: defaultDueDate,
+          listId: defaultListId,
+          priority: 'none',
+          recurrence: finalRecurrence,
+          subtasks: [],
+          attachments: inlineAttachments,
+        },
+        {
+          signal: controller.signal,
+          onAttachmentProgress: (attId, progress) =>
+            batch.setProgress(attId, progress),
+          onAttachmentPhase: (attId, phase, err) =>
+            batch.setPhase(attId, phase, err),
+        }
+      );
+
+      batch.clearBatchJobs();
       setInlineTitle('');
       setInlineRecurrence(buildRecurrenceLabel('none'));
       setInlineAttachments([]);
       setShowInlineRecurrenceMenu(false);
-    } catch {
+    } catch (err) {
+      batch.finalizeUnsettledAsError(err);
       // Toast already surfaced by handleCreateTask; keep draft so user can retry or remove attachment
+    } finally {
+      if (inlineAbortRef.current === controller) {
+        inlineAbortRef.current = null;
+      }
+      setInlineSubmitting(false);
     }
   };
 
@@ -1437,45 +1501,62 @@ export default function App() {
           </header>
 
           {/* Inline Quick Add Bar */}
-          <div className="px-gutter-xl pt-gutter-lg pb-gutter-sm relative">
+          <div className="px-gutter-xl pt-gutter-lg pb-gutter-sm relative flex flex-col gap-2">
             <form
               onSubmit={handleInlineAddSubmit}
               className="flex flex-col gap-2 px-gutter-md py-gutter-sm rounded border border-app-outline-variant bg-app-surface-container-low focus-within:border-app-primary focus-within:bg-app-surface-container-lowest transition-colors"
             >
               <div className="flex items-center gap-gutter-md">
-                <Icon name="add_circle" size={20} className="text-app-primary" />
+                <Icon
+                  name={inlineSubmitting ? 'sync' : 'add_circle'}
+                  size={20}
+                  className={`text-app-primary ${inlineSubmitting ? 'animate-spin' : ''}`}
+                />
                 <input
                   type="text"
+                  disabled={inlineSubmitting}
                   value={inlineTitle}
                   onChange={(e) => setInlineTitle(e.target.value)}
                   placeholder={`Aggiungi attività in "${currentViewTitle}" (es. Pagare bolletta ogni mese)...`}
-                  className="w-full bg-transparent border-none p-0 font-body text-body-md text-app-on-surface placeholder:text-app-outline focus:ring-0 focus:outline-none"
+                  className="w-full bg-transparent border-none p-0 font-body text-body-md text-app-on-surface placeholder:text-app-outline focus:ring-0 focus:outline-none disabled:opacity-60"
                 />
                 <div className="flex items-center gap-gutter-xs shrink-0">
-                  <button
-                    type="button"
-                    aria-label="Imposta ricorrenza"
-                    onClick={() => setShowInlineRecurrenceMenu((p) => !p)}
-                    className={`p-1.5 rounded cursor-pointer transition-colors ${
-                      inlineRecurrence.type !== 'none'
-                        ? 'bg-app-primary-container text-app-on-primary-container'
-                        : 'text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-primary'
-                    }`}
-                  >
-                    <Icon name="repeat" size={18} />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Allega file"
-                    onClick={() => inlineFileInputRef.current?.click()}
-                    className={`p-1.5 rounded cursor-pointer transition-colors ${
-                      inlineAttachments.length > 0
-                        ? 'bg-app-primary-container text-app-on-primary-container'
-                        : 'text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-primary'
-                    }`}
-                  >
-                    <Icon name="attach_file" size={18} />
-                  </button>
+                  {inlineSubmitting ? (
+                    <button
+                      type="button"
+                      onClick={() => inlineAbortRef.current?.abort()}
+                      className="px-2 py-1 rounded border border-app-outline-variant bg-app-surface-container-lowest font-label text-label-md text-app-on-surface hover:bg-app-surface-container cursor-pointer"
+                    >
+                      Annulla
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        aria-label="Imposta ricorrenza"
+                        onClick={() => setShowInlineRecurrenceMenu((p) => !p)}
+                        className={`p-1.5 rounded cursor-pointer transition-colors ${
+                          inlineRecurrence.type !== 'none'
+                            ? 'bg-app-primary-container text-app-on-primary-container'
+                            : 'text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-primary'
+                        }`}
+                      >
+                        <Icon name="repeat" size={18} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Allega file"
+                        onClick={() => inlineFileInputRef.current?.click()}
+                        className={`p-1.5 rounded cursor-pointer transition-colors ${
+                          inlineAttachments.length > 0
+                            ? 'bg-app-primary-container text-app-on-primary-container'
+                            : 'text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-primary'
+                        }`}
+                      >
+                        <Icon name="attach_file" size={18} />
+                      </button>
+                    </>
+                  )}
                   <input
                     ref={inlineFileInputRef}
                     type="file"
@@ -1497,8 +1578,9 @@ export default function App() {
                       {inlineRecurrence.label}
                       <button
                         type="button"
+                        disabled={inlineSubmitting}
                         onClick={() => setInlineRecurrence(buildRecurrenceLabel('none'))}
-                        className="ml-0.5 cursor-pointer"
+                        className="ml-0.5 cursor-pointer disabled:opacity-40"
                       >
                         <Icon name="close" size={13} />
                       </button>
@@ -1513,12 +1595,13 @@ export default function App() {
                       {att.name}
                       <button
                         type="button"
+                        disabled={inlineSubmitting}
                         onClick={() =>
                           setInlineAttachments((prev) =>
                             prev.filter((a) => a.id !== att.id)
                           )
                         }
-                        className="ml-0.5 cursor-pointer"
+                        className="ml-0.5 cursor-pointer disabled:opacity-40"
                       >
                         <Icon name="close" size={13} />
                       </button>
@@ -1527,6 +1610,16 @@ export default function App() {
                 </div>
               )}
             </form>
+
+            {inlineUploadJobs.length > 0 && (
+              <AttachmentUploadStatusList
+                jobs={inlineUploadJobs}
+                compact
+                onCancel={(jobId) => attachmentUploadManager.cancelJob(jobId)}
+                onRetry={() => undefined}
+                onDismiss={(jobId) => attachmentUploadManager.dismissJob(jobId)}
+              />
+            )}
 
             {showInlineRecurrenceMenu && (
               <div className="mt-2 p-2 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-md flex flex-wrap gap-1.5">
