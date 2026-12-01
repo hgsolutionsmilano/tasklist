@@ -1,7 +1,7 @@
 import React from 'react';
 import { Task, TaskList } from '../types';
 import {
-  formatShortDate,
+  formatTaskDueDateTime,
   getListColorClasses,
   getPriorityMeta,
   isOverdue,
@@ -27,6 +27,7 @@ export const MobileTaskRow: React.FC<MobileTaskRowProps> = ({
   const priorityMeta = getPriorityMeta(task.priority);
   const listColor = list ? getListColorClasses(list.color) : null;
   const attCount = Math.max(task.attachments.length, task.attachmentCount ?? 0);
+  const dueDateTimeLabel = formatTaskDueDateTime(task.dueDate, task.dueTime);
 
   return (
     <div
@@ -57,19 +58,17 @@ export const MobileTaskRow: React.FC<MobileTaskRowProps> = ({
         </p>
 
         <div className="flex flex-wrap items-center gap-gutter-sm">
-          {overdue && task.dueDate && (
-            <span className="font-label text-label-md text-app-error tabular-nums">
-              {formatShortDate(task.dueDate)}
-            </span>
-          )}
-
-          {!overdue && task.dueTime && (
+          {dueDateTimeLabel && (
             <span
-              className={`font-label text-label-md tabular-nums ${
-                isFirstHighlight ? 'text-app-primary' : 'text-app-on-surface-variant'
+              className={`font-label text-label-md tabular-nums whitespace-nowrap ${
+                overdue
+                  ? 'text-app-error'
+                  : isFirstHighlight
+                  ? 'text-app-primary'
+                  : 'text-app-on-surface-variant'
               }`}
             >
-              {task.dueTime}
+              {dueDateTimeLabel}
             </span>
           )}
 

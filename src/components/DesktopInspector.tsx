@@ -27,14 +27,16 @@ interface DesktopInspectorProps {
   onDeleteTask: (taskId: string) => void;
   onDeleteSeries?: (task: Task) => void;
   onDuplicateTask: (task: Task) => void;
-  onPreviewAttachment: (att: Attachment) => void;
+  onDownloadAttachment: (att: Attachment) => void;
   onAddAttachment: (
     task: Task,
     att: Attachment,
     options?: AddAttachmentWorkflowOptions
   ) => Promise<void>;
   onRemoveAttachment: (task: Task, attId: string) => Promise<void>;
-  busyAttachmentId?: string | null;
+  downloadingAttachmentIds?: Record<string, boolean>;
+  removingAttachmentIds?: Record<string, boolean>;
+  attachmentDownloadErrors?: Record<string, string>;
 }
 
 export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
@@ -45,10 +47,12 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
   onDeleteTask,
   onDeleteSeries,
   onDuplicateTask,
-  onPreviewAttachment,
+  onDownloadAttachment,
   onAddAttachment,
   onRemoveAttachment,
-  busyAttachmentId = null,
+  downloadingAttachmentIds = {},
+  removingAttachmentIds = {},
+  attachmentDownloadErrors = {},
 }) => {
   const [editingTitle, setEditingTitle] = React.useState(false);
   const [titleDraft, setTitleDraft] = React.useState('');
@@ -626,8 +630,12 @@ export const DesktopInspector: React.FC<DesktopInspectorProps> = ({
                   key={att.id}
                   attachment={att}
                   size="compact"
-                  busy={busyAttachmentId === att.id}
-                  onPreview={onPreviewAttachment}
+                  busy={Boolean(
+                    downloadingAttachmentIds[att.id] ||
+                      removingAttachmentIds[att.id]
+                  )}
+                  errorMessage={attachmentDownloadErrors[att.id] ?? null}
+                  onDownload={onDownloadAttachment}
                   onRemove={(attId) => {
                     void onRemoveAttachment(task, attId);
                   }}

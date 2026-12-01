@@ -1,7 +1,6 @@
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import { collection, getDocs, query, where } from 'firebase/firestore';
 import React from 'react';
-import { AttachmentPreviewModal } from './components/AttachmentPreviewModal';
 import { AttachmentUploadStatusList } from './components/AttachmentUploadStatusList';
 import { AuthGateScreen } from './components/AuthGateScreen';
 import { CompletedTasksSection } from './components/CompletedTasksSection';
@@ -61,11 +60,7 @@ import {
   Task,
   TaskList,
 } from './types';
-import {
-  AttachmentError,
-  attachmentHasBinarySource,
-  getPreviewStrategy,
-} from './utils/attachmentUtils';
+import { AttachmentError } from './utils/attachmentUtils';
 import {
   CollapsedViewsMap,
   getViewCollapseKey,
@@ -80,6 +75,7 @@ import {
   buildRecurrenceLabel,
   detectNaturalRecurrence,
   formatDayHeader,
+  formatTaskDueDateTime,
   getListColorClasses,
   isOverdue,
   isWithinNext7Days,
@@ -156,15 +152,18 @@ export default function App() {
   const inlineAbortRef = React.useRef<AbortController | null>(null);
   const inlineUploadJobs = useUploadJobs('inline-add');
 
-  // Modals & attachment activity state
+  // Modals & per-attachment activity state
   const [desktopModalOpen, setDesktopModalOpen] = React.useState(false);
   const [mobileSheetOpen, setMobileSheetOpen] = React.useState(false);
-  const [previewAttachment, setPreviewAttachment] = React.useState<Attachment | null>(
-    null
-  );
-  const [busyAttachmentId, setBusyAttachmentId] = React.useState<string | null>(
-    null
-  );
+  const [downloadingAttachmentIds, setDownloadingAttachmentIds] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [removingAttachmentIds, setRemovingAttachmentIds] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [attachmentDownloadErrors, setAttachmentDownloadErrors] = React.useState<
+    Record<string, string>
+  >({});
 
   // Completed section collapse preferences (per user, per view)
   const [collapsedViews, setCollapsedViews] = React.useState<CollapsedViewsMap>({});
@@ -221,6 +220,9 @@ export default function App() {
         setCollapsedViews({});
         setPendingWriteTaskIds(new Set());
         setOfflinePendingTaskIds([]);
+        setDownloadingAttachmentIds({});
+        setRemovingAttachmentIds({});
+        setAttachmentDownloadErrors({});
         setSyncReady(false);
         for (const job of attachmentUploadManager.getJobs()) {
           attachmentUploadManager.clearScope(job.scopeKey, true);
@@ -644,29 +646,42 @@ export default function App() {
     }
   };
 
-  const handleOpenAttachment = async (att: Attachment) => {
-    if (!user) return;
-    const displayName = att.originalName ?? att.name;
-    const strategy = getPreviewStrategy(att.mimeType, displayName);
-
-    if (strategy === 'download' && attachmentHasBinarySource(att)) {
-      setBusyAttachmentId(att.id);
-      try {
-        await downloadAttachment(att, user.uid);
-        showToast(`Download avviato: ${displayName}`);
-      } catch (err) {
-        showToast(
-          err instanceof Error
-            ? err.message
-            : `Impossibile scaricare "${displayName}".`
-        );
-      } finally {
-        setBusyAttachmentId(null);
-      }
+  const handleDownloadAttachment = async (att: Attachment) => {
+    if (!user) {
+      showToast('Sessione scaduta. Effettua nuovamente il login con Google.');
+      return;
+    }
+    if (downloadingAttachmentIds[att.id] || removingAttachmentIds[att.id]) {
       return;
     }
 
-    setPreviewAttachment(att);
+    const displayName = att.originalName ?? att.name;
+    setDownloadingAttachmentIds((prev) => ({ ...prev, [att.id]: true }));
+    setAttachmentDownloadErrors((prev) => {
+      if (!(att.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[att.id];
+      return next;
+    });
+
+    try {
+      const retrieved = await downloadAttachment(att, user.uid);
+      showToast(`Download avviato: ${retrieved.originalName}`);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : `Impossibile scaricare "${displayName}".`;
+      setAttachmentDownloadErrors((prev) => ({ ...prev, [att.id]: message }));
+      showToast(message);
+    } finally {
+      setDownloadingAttachmentIds((prev) => {
+        if (!(att.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+    }
   };
 
   const handleAddAttachment = async (
@@ -701,7 +716,13 @@ export default function App() {
 
   const handleRemoveAttachment = async (task: Task, attId: string) => {
     if (!user) return;
-    setBusyAttachmentId(attId);
+    setRemovingAttachmentIds((prev) => ({ ...prev, [attId]: true }));
+    setAttachmentDownloadErrors((prev) => {
+      if (!(attId in prev)) return prev;
+      const next = { ...prev };
+      delete next[attId];
+      return next;
+    });
     try {
       await removeAttachmentFromTaskInFirestore(user.uid, task, attId);
       showToast('Allegato rimosso');
@@ -712,7 +733,12 @@ export default function App() {
       }
       setAsyncError(err instanceof Error ? err : new Error(String(err)));
     } finally {
-      setBusyAttachmentId(null);
+      setRemovingAttachmentIds((prev) => {
+        if (!(attId in prev)) return prev;
+        const next = { ...prev };
+        delete next[attId];
+        return next;
+      });
     }
   };
 
@@ -1078,17 +1104,21 @@ export default function App() {
           onToggleComplete={handleToggleComplete}
           onDeleteTask={handleDeleteTask}
           onDeleteSeries={handleDeleteSeries}
-          onPreviewAttachment={handleOpenAttachment}
+          onDownloadAttachment={handleDownloadAttachment}
           onAddAttachment={handleAddAttachment}
           onRemoveAttachment={handleRemoveAttachment}
-          busyAttachmentId={busyAttachmentId}
+          downloadingAttachmentIds={downloadingAttachmentIds}
+          removingAttachmentIds={removingAttachmentIds}
+          attachmentDownloadErrors={attachmentDownloadErrors}
         />
-        <AttachmentPreviewModal
-          attachment={previewAttachment}
-          uid={user.uid}
-          onClose={() => setPreviewAttachment(null)}
-          onToast={showToast}
-        />
+        {toastMessage && (
+          <div
+            role="status"
+            className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem)] px-4 py-2.5 rounded-md bg-app-inverse-surface text-app-inverse-on-surface font-label text-label-lg shadow-lg text-center"
+          >
+            {toastMessage}
+          </div>
+        )}
       </>
     );
   }
@@ -1144,26 +1174,31 @@ export default function App() {
                     </p>
                   ) : (
                     <div className="flex flex-col divide-y divide-app-outline-variant/50">
-                      {notificationTasks.map((nt) => (
-                        <button
-                          key={nt.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedTaskId(nt.id);
-                            setShowNotifications(false);
-                          }}
-                          className="py-2 text-left hover:bg-app-surface-container-low rounded px-1 cursor-pointer"
-                        >
-                          <p className="font-title text-label-md text-app-on-surface truncate">
-                            {nt.title}
-                          </p>
-                          <p className="font-label text-label-md text-app-error tabular-nums">
-                            {isOverdue(nt)
-                              ? 'Scaduta'
-                              : `${nt.dueTime ?? 'Oggi'} • ${nt.reminder}`}
-                          </p>
-                        </button>
-                      ))}
+                      {notificationTasks.map((nt) => {
+                        const dueLabel = formatTaskDueDateTime(nt.dueDate, nt.dueTime);
+                        return (
+                          <button
+                            key={nt.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedTaskId(nt.id);
+                              setShowNotifications(false);
+                            }}
+                            className="py-2 text-left hover:bg-app-surface-container-low rounded px-1 cursor-pointer"
+                          >
+                            <p className="font-title text-label-md text-app-on-surface truncate">
+                              {nt.title}
+                            </p>
+                            <p className="font-label text-label-md text-app-error tabular-nums truncate">
+                              {isOverdue(nt)
+                                ? dueLabel
+                                  ? `Scaduta · ${dueLabel}`
+                                  : 'Scaduta'
+                                : [dueLabel, nt.reminder].filter(Boolean).join(' • ')}
+                            </p>
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1910,10 +1945,12 @@ export default function App() {
           onDeleteTask={handleDeleteTask}
           onDeleteSeries={handleDeleteSeries}
           onDuplicateTask={handleDuplicateTask}
-          onPreviewAttachment={handleOpenAttachment}
+          onDownloadAttachment={handleDownloadAttachment}
           onAddAttachment={handleAddAttachment}
           onRemoveAttachment={handleRemoveAttachment}
-          busyAttachmentId={busyAttachmentId}
+          downloadingAttachmentIds={downloadingAttachmentIds}
+          removingAttachmentIds={removingAttachmentIds}
+          attachmentDownloadErrors={attachmentDownloadErrors}
         />
       </div>
 
@@ -2465,17 +2502,10 @@ export default function App() {
         onCreateTask={handleCreateTask}
       />
 
-      <AttachmentPreviewModal
-        attachment={previewAttachment}
-        uid={user.uid}
-        onClose={() => setPreviewAttachment(null)}
-        onToast={showToast}
-      />
-
       {toastMessage && (
         <div
           role="status"
-          className="fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-md bg-app-inverse-surface text-app-inverse-on-surface font-label text-label-lg shadow-lg whitespace-nowrap"
+          className="fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem)] px-4 py-2.5 rounded-md bg-app-inverse-surface text-app-inverse-on-surface font-label text-label-lg shadow-lg text-center"
         >
           {toastMessage}
         </div>

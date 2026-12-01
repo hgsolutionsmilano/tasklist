@@ -1,7 +1,7 @@
 import React from 'react';
 import { Task, TaskList } from '../types';
 import {
-  formatShortDate,
+  formatTaskDueDateTime,
   getListColorClasses,
   getPriorityMeta,
   isOverdue,
@@ -29,6 +29,7 @@ export const DesktopTaskRow: React.FC<DesktopTaskRowProps> = ({
   const priorityMeta = getPriorityMeta(task.priority);
   const listColor = list ? getListColorClasses(list.color) : null;
   const attCount = Math.max(task.attachments.length, task.attachmentCount ?? 0);
+  const dueDateTimeLabel = formatTaskDueDateTime(task.dueDate, task.dueTime);
 
   if (task.completed) {
     return (
@@ -54,10 +55,19 @@ export const DesktopTaskRow: React.FC<DesktopTaskRowProps> = ({
         <span className="font-body text-body-md text-app-on-surface-variant line-through truncate">
           {task.title}
         </span>
-        {task.recurrence.type !== 'none' && (
-          <span className="ml-auto font-label text-label-md text-app-on-surface-variant shrink-0 whitespace-nowrap">
-            {task.recurrence.label}
-          </span>
+        {(dueDateTimeLabel || task.recurrence.type !== 'none') && (
+          <div className="ml-auto flex items-center gap-gutter-sm shrink-0 whitespace-nowrap">
+            {dueDateTimeLabel && (
+              <span className="font-label text-label-md text-app-outline tabular-nums">
+                {dueDateTimeLabel}
+              </span>
+            )}
+            {task.recurrence.type !== 'none' && (
+              <span className="font-label text-label-md text-app-on-surface-variant">
+                {task.recurrence.label}
+              </span>
+            )}
+          </div>
         )}
       </div>
     );
@@ -108,27 +118,26 @@ export const DesktopTaskRow: React.FC<DesktopTaskRowProps> = ({
           </span>
         </div>
 
-        {(task.dueTime ||
-          overdue ||
+        {(dueDateTimeLabel ||
           task.recurrence.type !== 'none' ||
           attCount > 0 ||
           task.subtasks.length > 0) && (
           <div className="flex flex-wrap items-center gap-gutter-sm">
-            {overdue && task.dueDate && (
-              <span className="inline-flex items-center gap-1 font-label text-label-md text-app-error tabular-nums">
-                <Icon name="event" size={14} />
-                {formatShortDate(task.dueDate)}
-              </span>
-            )}
-
-            {!overdue && task.dueTime && (
+            {dueDateTimeLabel && (
               <span
-                className={`inline-flex items-center gap-1 font-label text-label-md tabular-nums ${
-                  selected ? 'text-app-primary' : 'text-app-on-surface-variant'
+                className={`inline-flex items-center gap-1 font-label text-label-md tabular-nums whitespace-nowrap ${
+                  overdue
+                    ? 'text-app-error'
+                    : selected
+                    ? 'text-app-primary'
+                    : 'text-app-on-surface-variant'
                 }`}
               >
-                <Icon name="schedule" size={14} />
-                {task.dueTime}
+                <Icon
+                  name={overdue ? 'event' : task.dueTime ? 'schedule' : 'event'}
+                  size={14}
+                />
+                {dueDateTimeLabel}
               </span>
             )}
 

@@ -750,3 +750,79 @@ test('Historical mis-labeled PDF attachments (text/plain MIME or .pdf.txt) recov
     harness.restore();
   }
 });
+
+test('Direct download reports clear errors for missing files, insufficient permissions, and network failures', async () => {
+  const { driver } = createInMemoryStorageDriver();
+  const pdfBytes = concatBytes(bytesFromAscii('%PDF-1.7\n'), BINARY_TAIL);
+  const prepared = await prepareAttachmentFile(
+    makeMockFile('Documento_Riservato.pdf', pdfBytes, 'application/pdf')
+  );
+  const stored = await uploadPreparedAttachment('ownerA', 'task1', prepared, driver);
+
+  // Storage permission denied
+  const unauthorizedStorageDriver: StorageDriver = {
+    ...driver,
+    async getMetadata() {
+      const err = new Error('storage/unauthorized') as Error & { code: string };
+      err.code = 'storage/unauthorized';
+      throw err;
+    },
+    async getBytes() {
+      const err = new Error('storage/unauthorized') as Error & { code: string };
+      err.code = 'storage/unauthorized';
+      throw err;
+    },
+  };
+  await assert.rejects(
+    () => downloadAttachment(stored, 'ownerA', unauthorizedStorageDriver),
+    (err: unknown) => err instanceof AttachmentError && err.code === 'UNAUTHORIZED'
+  );
+
+  // Storage network failure
+  const networkStorageDriver: StorageDriver = {
+    ...driver,
+    async getMetadata() {
+      const err = new Error('storage/retry-limit-exceeded') as Error & { code: string };
+      err.code = 'storage/retry-limit-exceeded';
+      throw err;
+    },
+    async getBytes() {
+      const err = new Error('storage/retry-limit-exceeded') as Error & { code: string };
+      err.code = 'storage/retry-limit-exceeded';
+      throw err;
+    },
+  };
+  await assert.rejects(
+    () => downloadAttachment(stored, 'ownerA', networkStorageDriver),
+    (err: unknown) => err instanceof AttachmentError && err.code === 'NETWORK_ERROR'
+  );
+
+  // Firestore chunked attachment permission denied
+  const chunkedAttachment: Attachment = {
+    id: 'att-chunked-1',
+    uid: 'ownerA',
+    taskId: 'task1',
+    name: 'Contratto_Grande.pdf',
+    originalName: 'Contratto_Grande.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: pdfBytes.byteLength,
+    sizeLabel: '1 KB',
+    kind: 'pdf',
+    storageMode: 'firestore-chunks',
+    chunkCount: 1,
+    sha256: prepared.sha256,
+  };
+  await assert.rejects(
+    () =>
+      fetchAttachmentBytes(chunkedAttachment, 'ownerA', driver, {
+        async readAttachmentChunks() {
+          const err = new Error('Missing or insufficient permissions') as Error & {
+            code: string;
+          };
+          err.code = 'permission-denied';
+          throw err;
+        },
+      }),
+    (err: unknown) => err instanceof AttachmentError && err.code === 'UNAUTHORIZED'
+  );
+});

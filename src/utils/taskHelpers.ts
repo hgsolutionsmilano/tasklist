@@ -54,15 +54,77 @@ export function formatDayHeader(iso: string): string {
   return formatUtcDayHeader(iso);
 }
 
-export function formatTaskScheduleLine(dueDate: string | null, dueTime?: string): string {
-  if (!dueDate) return 'Nessuna data';
-  const base =
-    dueDate === TODAY_ISO
-      ? 'Oggi'
-      : dueDate === addDaysIso(TODAY_ISO, 1)
-      ? 'Domani'
-      : formatDayHeader(dueDate);
-  return dueTime ? `${base}, ${dueTime}` : base;
+export function normalizeDueTime(dueTime: string | null | undefined): string {
+  if (typeof dueTime !== 'string') return '';
+  const trimmed = dueTime.trim();
+  if (!trimmed) return '';
+  const match = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(trimmed);
+  if (!match) return '';
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (!Number.isInteger(hours) || !Number.isInteger(minutes)) return '';
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return '';
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+}
+
+/**
+ * Formats a task due date into Italian GG/MM/AAAA format.
+ * - Pure ISO calendar dates (YYYY-MM-DD) are parsed without UTC conversion so they never shift +/-1 day across timezones.
+ * - Full ISO timestamps / Date values are formatted using the user's local timezone.
+ */
+export function formatItalianDate(
+  dueDate: string | Date | { toDate: () => Date } | null | undefined
+): string {
+  if (!dueDate) return '';
+
+  if (typeof dueDate === 'string') {
+    const trimmed = dueDate.trim();
+    if (!trimmed) return '';
+    if (isValidIsoDateString(trimmed)) {
+      const { year, month, day } = parseIsoDateParts(trimmed);
+      return `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${String(year).padStart(4, '0')}`;
+    }
+    const parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) return '';
+    return `${String(parsed.getDate()).padStart(2, '0')}/${String(
+      parsed.getMonth() + 1
+    ).padStart(2, '0')}/${String(parsed.getFullYear()).padStart(4, '0')}`;
+  }
+
+  const dateObj =
+    dueDate instanceof Date
+      ? dueDate
+      : typeof dueDate === 'object' && typeof dueDate.toDate === 'function'
+      ? dueDate.toDate()
+      : null;
+
+  if (!dateObj || Number.isNaN(dateObj.getTime())) return '';
+  return `${String(dateObj.getDate()).padStart(2, '0')}/${String(
+    dateObj.getMonth() + 1
+  ).padStart(2, '0')}/${String(dateObj.getFullYear()).padStart(4, '0')}`;
+}
+
+/**
+ * Centralized Italian task due date & time formatter:
+ * - Date + time -> "GG/MM/AAAA · HH:mm"
+ * - Date only   -> "GG/MM/AAAA" (never appends fake "00:00")
+ * - No due date -> ""
+ */
+export function formatTaskDueDateTime(
+  dueDate: string | Date | { toDate: () => Date } | null | undefined,
+  dueTime?: string | null
+): string {
+  const datePart = formatItalianDate(dueDate);
+  if (!datePart) return '';
+  const timePart = normalizeDueTime(dueTime);
+  return timePart ? `${datePart} · ${timePart}` : datePart;
+}
+
+export function formatTaskScheduleLine(
+  dueDate: string | null | undefined,
+  dueTime?: string | null
+): string {
+  return formatTaskDueDateTime(dueDate, dueTime) || 'Nessuna data';
 }
 
 export function isOverdue(task: Task): boolean {

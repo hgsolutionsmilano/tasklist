@@ -1,6 +1,6 @@
 import React from 'react';
 import { Task, TaskList } from '../types';
-import { formatShortDate, TODAY_ISO } from '../utils/taskHelpers';
+import { formatTaskDueDateTime } from '../utils/taskHelpers';
 import { DesktopTaskRow } from './DesktopTaskRow';
 import { Icon } from './Icon';
 
@@ -94,6 +94,7 @@ export const CompletedTasksSection: React.FC<CompletedTasksSectionProps> = ({
             <div className="rounded-md bg-app-surface-container-low border border-app-outline-variant/60 divide-y divide-app-outline-variant/40">
               {tasks.map((t) => {
                 const list = listLookup(t.listId);
+                const dueLabel = formatTaskDueDateTime(t.dueDate, t.dueTime);
                 return (
                   <div
                     key={t.id}
@@ -115,16 +116,9 @@ export const CompletedTasksSection: React.FC<CompletedTasksSectionProps> = ({
                       <p className="font-body text-body-md text-app-on-surface-variant line-through truncate">
                         {t.title}
                       </p>
-                      {(list || t.dueDate) && (
-                        <p className="font-label text-label-md text-app-outline truncate">
-                          {[
-                            list?.name,
-                            t.dueDate && t.dueDate !== TODAY_ISO
-                              ? formatShortDate(t.dueDate)
-                              : null,
-                          ]
-                            .filter(Boolean)
-                            .join(' · ')}
+                      {(list || dueLabel) && (
+                        <p className="font-label text-label-md text-app-outline truncate tabular-nums">
+                          {[list?.name, dueLabel].filter(Boolean).join(' · ')}
                         </p>
                       )}
                     </div>

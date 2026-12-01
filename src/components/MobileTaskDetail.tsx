@@ -26,14 +26,16 @@ interface MobileTaskDetailProps {
   onToggleComplete: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onDeleteSeries?: (task: Task) => void;
-  onPreviewAttachment: (att: Attachment) => void;
+  onDownloadAttachment: (att: Attachment) => void;
   onAddAttachment: (
     task: Task,
     att: Attachment,
     options?: AddAttachmentWorkflowOptions
   ) => Promise<void>;
   onRemoveAttachment: (task: Task, attId: string) => Promise<void>;
-  busyAttachmentId?: string | null;
+  downloadingAttachmentIds?: Record<string, boolean>;
+  removingAttachmentIds?: Record<string, boolean>;
+  attachmentDownloadErrors?: Record<string, string>;
 }
 
 export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
@@ -45,10 +47,12 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
   onToggleComplete,
   onDeleteTask,
   onDeleteSeries,
-  onPreviewAttachment,
+  onDownloadAttachment,
   onAddAttachment,
   onRemoveAttachment,
-  busyAttachmentId = null,
+  downloadingAttachmentIds = {},
+  removingAttachmentIds = {},
+  attachmentDownloadErrors = {},
 }) => {
   const [editingRecurrence, setEditingRecurrence] = React.useState(false);
   const [addingSubtask, setAddingSubtask] = React.useState(false);
@@ -411,8 +415,12 @@ export const MobileTaskDetail: React.FC<MobileTaskDetailProps> = ({
               <AttachmentCard
                 key={att.id}
                 attachment={att}
-                busy={busyAttachmentId === att.id}
-                onPreview={onPreviewAttachment}
+                busy={Boolean(
+                  downloadingAttachmentIds[att.id] ||
+                    removingAttachmentIds[att.id]
+                )}
+                errorMessage={attachmentDownloadErrors[att.id] ?? null}
+                onDownload={onDownloadAttachment}
                 onRemove={(attId) => {
                   void onRemoveAttachment(task, attId);
                 }}

@@ -32,6 +32,7 @@ import {
   inferKindFromMimeAndName,
   inferMimeTypeFromFilename,
   logAttachmentEvent,
+  mapFirestoreAttachmentError,
   reconcileRetrievedAttachmentFormat,
   validateAndSanitizeFilename,
   validateFileTypeAndBytes,
@@ -941,6 +942,23 @@ export async function fetchAttachmentBytes(
       throw err;
     }
 
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const offlineErr = new AttachmentError(
+        'NETWORK_ERROR',
+        'Connessione Internet assente: impossibile scaricare l’allegato. Verifica la connessione e riprova.'
+      );
+      logAttachmentEvent({
+        attachmentId: attachment.id,
+        operation: 'download',
+        sizeBytes: attachment.sizeBytes,
+        mimeType: attachment.mimeType,
+        outcome: 'error',
+        errorCode: offlineErr.code,
+        errorMessage: offlineErr.message,
+      });
+      throw offlineErr;
+    }
+
     try {
       const [remoteMeta, bytes] = await Promise.all([
         driver.getMetadata(attachment.storagePath),
@@ -1049,11 +1067,44 @@ export async function fetchAttachmentBytes(
       );
     }
 
-    const chunks = await chunkStore.readAttachmentChunks(
-      currentUid,
-      sourceTaskId,
-      sourceAttachmentId
-    );
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const offlineErr = new AttachmentError(
+        'NETWORK_ERROR',
+        'Connessione Internet assente: impossibile scaricare l’allegato. Verifica la connessione e riprova.'
+      );
+      logAttachmentEvent({
+        attachmentId: attachment.id,
+        operation: 'download',
+        sizeBytes: attachment.sizeBytes,
+        mimeType: attachment.mimeType,
+        outcome: 'error',
+        errorCode: offlineErr.code,
+        errorMessage: offlineErr.message,
+      });
+      throw offlineErr;
+    }
+
+    let chunks: FirestoreChunkRecord[];
+    try {
+      chunks = await chunkStore.readAttachmentChunks(
+        currentUid,
+        sourceTaskId,
+        sourceAttachmentId
+      );
+    } catch (err) {
+      const mapped = mapFirestoreAttachmentError(err, originalName);
+      logAttachmentEvent({
+        attachmentId: attachment.id,
+        operation: 'download',
+        sizeBytes: attachment.sizeBytes,
+        mimeType: attachment.mimeType,
+        outcome: 'error',
+        errorCode: mapped.code,
+        rawCode: extractFirebaseErrorCode(err) || undefined,
+        errorMessage: mapped.message,
+      });
+      throw mapped;
+    }
     if (chunks.length !== attachment.chunkCount) {
       throw new AttachmentError(
         'CORRUPTED_INTEGRITY',
