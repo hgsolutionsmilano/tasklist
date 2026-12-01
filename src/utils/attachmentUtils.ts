@@ -171,6 +171,12 @@ const SUPPORTED_FORMATS: FormatSpec[] = [
   {
     ext: 'pdf',
     mimeType: 'application/pdf',
+    aliases: [
+      'application/x-pdf',
+      'application/acrobat',
+      'applications/vnd.pdf',
+      'text/pdf',
+    ],
     kind: 'pdf',
     strategy: 'new-tab',
     expectedSignatures: ['pdf'],
@@ -427,16 +433,37 @@ export function detectBinarySignature(bytes: Uint8Array): BinarySignature {
     return 'executable';
   }
 
-  // PDF: %PDF-
-  if (
-    bytes.byteLength >= 5 &&
-    bytes[0] === 0x25 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x44 &&
-    bytes[3] === 0x46 &&
-    bytes[4] === 0x2d
-  ) {
-    return 'pdf';
+  // PDF: %PDF- at offset 0, or preceded only by UTF-8 BOM / ASCII whitespace within first 64 bytes (ISO 32000)
+  if (bytes.byteLength >= 5) {
+    let pdfScanStart = 0;
+    if (
+      bytes.byteLength >= 8 &&
+      bytes[0] === 0xef &&
+      bytes[1] === 0xbb &&
+      bytes[2] === 0xbf
+    ) {
+      pdfScanStart = 3;
+    }
+    const maxLeading = Math.min(bytes.byteLength - 5, pdfScanStart + 64);
+    while (
+      pdfScanStart < maxLeading &&
+      (bytes[pdfScanStart] === 0x20 ||
+        bytes[pdfScanStart] === 0x09 ||
+        bytes[pdfScanStart] === 0x0a ||
+        bytes[pdfScanStart] === 0x0d)
+    ) {
+      pdfScanStart += 1;
+    }
+    if (
+      pdfScanStart + 5 <= bytes.byteLength &&
+      bytes[pdfScanStart] === 0x25 &&
+      bytes[pdfScanStart + 1] === 0x50 &&
+      bytes[pdfScanStart + 2] === 0x44 &&
+      bytes[pdfScanStart + 3] === 0x46 &&
+      bytes[pdfScanStart + 4] === 0x2d
+    ) {
+      return 'pdf';
+    }
   }
 
   // JPEG: FF D8 FF
@@ -606,12 +633,24 @@ export function validateFileTypeAndBytes(
     normalizedBrowserMime !== spec.mimeType &&
     !(spec.aliases?.includes(normalizedBrowserMime))
   ) {
-    // Allow text/plain when browser labels .csv/.md/.json as text/plain, already in aliases.
-    // Otherwise reject contradictory MIME spoofing (e.g. image/png claimed for a PDF or EXE).
-    throw new AttachmentError(
-      'MIME_MISMATCH',
-      `MIME type dichiarato (${normalizedBrowserMime}) incoerente con il file .${extension} verificato (${spec.mimeType}).`
-    );
+    // Some browsers/OSes mislabel verified %PDF- files as text/plain; normalize to application/pdf and log anomaly
+    if (spec.ext === 'pdf' && signature === 'pdf' && normalizedBrowserMime === 'text/plain') {
+      logAttachmentEvent({
+        attachmentId: originalName,
+        operation: 'validate',
+        sizeBytes: bytes.byteLength,
+        mimeType: normalizedBrowserMime,
+        outcome: 'success',
+        errorCode: 'MIME_MISMATCH',
+        errorMessage: `MIME browser "${normalizedBrowserMime}" normalizzato ad "application/pdf" dopo verifica firma %PDF-.`,
+      });
+    } else {
+      // Reject contradictory MIME spoofing (e.g. image/png claimed for a PDF or EXE).
+      throw new AttachmentError(
+        'MIME_MISMATCH',
+        `MIME type dichiarato (${normalizedBrowserMime}) incoerente con il file .${extension} verificato (${spec.mimeType}).`
+      );
+    }
   }
 
   return {
@@ -630,11 +669,194 @@ export function inferMimeTypeFromFilename(filename: string): string {
   return FORMAT_BY_EXT.get(ext)?.mimeType ?? 'application/octet-stream';
 }
 
+export function inferKindFromMimeAndName(
+  mimeType: string | undefined,
+  filename: string
+): AttachmentKind {
+  const cleanMime = (mimeType ?? '').split(';')[0].trim().toLowerCase();
+  if (cleanMime === 'application/pdf') return 'pdf';
+  if (cleanMime.startsWith('image/')) return 'image';
+  if (
+    cleanMime === 'text/csv' ||
+    cleanMime.includes('spreadsheet') ||
+    cleanMime.includes('ms-excel')
+  ) {
+    return 'sheet';
+  }
+  const ext = extractFileExtension(filename);
+  return FORMAT_BY_EXT.get(ext)?.kind ?? 'doc';
+}
+
+/**
+ * Builds an RFC 6266 / RFC 5987 Content-Disposition header value that forces
+ * attachment download with the exact UTF-8 original filename (preserving spaces & accents).
+ */
+export function buildContentDispositionAttachment(
+  originalName: string,
+  storageName?: string
+): string {
+  const safeOriginal = validateAndSanitizeFilename(originalName).originalName;
+  const asciiFallback = (storageName || toSafeStorageFilename(safeOriginal))
+    .replace(/["\\;\r\n]/g, '_')
+    .slice(0, MAX_STORAGE_NAME_LENGTH);
+  const encodedUtf8 = encodeURIComponent(safeOriginal).replace(
+    /['()*!]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+}
+
+const TEXT_COMPATIBLE_EXTENSIONS = new Set(['txt', 'csv', 'json', 'md', 'rtf']);
+
+/**
+ * Reconciles filename, declared MIME type, and actual binary magic bytes during retrieval/download
+ * without mutating the underlying binary payload. Prevents verified PDFs or Office/image binaries
+ * with legacy/erroneous text/plain metadata from downloading as .txt.
+ */
+export function reconcileRetrievedAttachmentFormat(params: {
+  attachmentId: string;
+  originalName: string;
+  declaredMime?: string;
+  bytes: Uint8Array;
+}): {
+  filename: string;
+  mimeType: string;
+  kind: AttachmentKind;
+  signature: BinarySignature;
+  repaired: boolean;
+} {
+  const { attachmentId, declaredMime, bytes } = params;
+  const { originalName } = validateAndSanitizeFilename(params.originalName);
+  const cleanDeclared = (declaredMime ?? '').split(';')[0].trim().toLowerCase();
+  const signature = detectBinarySignature(bytes);
+  const ext = extractFileExtension(originalName);
+
+  // 1. Verified %PDF- binary bytes: ALWAYS serve as application/pdf and preserve/restore .pdf extension
+  if (signature === 'pdf') {
+    let repairedName = originalName;
+    if (/\.pdf\.txt$/i.test(repairedName)) {
+      repairedName = repairedName.slice(0, -4);
+    } else if (/\.txt$/i.test(repairedName)) {
+      repairedName = `${repairedName.slice(0, -4)}.pdf`;
+    } else if (!ext) {
+      repairedName = `${repairedName}.pdf`;
+    }
+
+    const mimeWasWrong =
+      cleanDeclared !== 'application/pdf' || repairedName !== originalName;
+    if (mimeWasWrong) {
+      logAttachmentEvent({
+        attachmentId,
+        operation: 'validate',
+        sizeBytes: bytes.byteLength,
+        mimeType: cleanDeclared || 'missing',
+        outcome: 'success',
+        errorCode: 'MIME_MISMATCH',
+        errorMessage: `Firma %PDF- verificata: MIME "${cleanDeclared || 'vuoto'}" normalizzato ad "application/pdf" (file "${repairedName}").`,
+      });
+    }
+
+    return {
+      filename: repairedName,
+      mimeType: 'application/pdf',
+      kind: 'pdf',
+      signature,
+      repaired: mimeWasWrong,
+    };
+  }
+
+  // 2. Other verified binary signatures (images, OOXML/ZIP, OLE2): strip accidental trailing .txt & fix generic/text MIME
+  if (
+    signature === 'jpeg' ||
+    signature === 'png' ||
+    signature === 'gif' ||
+    signature === 'webp' ||
+    signature === 'zip-container' ||
+    signature === 'ole2'
+  ) {
+    let repairedName = originalName;
+    if (/\.txt$/i.test(repairedName)) {
+      const candidateWithoutTxt = repairedName.slice(0, -4);
+      const innerExt = extractFileExtension(candidateWithoutTxt);
+      const innerSpec = FORMAT_BY_EXT.get(innerExt);
+      if (innerSpec && innerSpec.expectedSignatures.includes(signature)) {
+        repairedName = candidateWithoutTxt;
+      }
+    }
+
+    const effectiveExt = extractFileExtension(repairedName);
+    const spec = FORMAT_BY_EXT.get(effectiveExt);
+    if (spec && spec.expectedSignatures.includes(signature)) {
+      const mimeMatches =
+        cleanDeclared === spec.mimeType ||
+        Boolean(spec.aliases?.includes(cleanDeclared));
+      const repaired = !mimeMatches || repairedName !== originalName;
+      if (repaired) {
+        logAttachmentEvent({
+          attachmentId,
+          operation: 'validate',
+          sizeBytes: bytes.byteLength,
+          mimeType: cleanDeclared || 'missing',
+          outcome: 'success',
+          errorCode: 'MIME_MISMATCH',
+          errorMessage: `Firma "${signature}" verificata: MIME "${cleanDeclared || 'vuoto'}" riconciliato a "${spec.mimeType}".`,
+        });
+      }
+      return {
+        filename: repairedName,
+        mimeType: spec.mimeType,
+        kind: spec.kind,
+        signature,
+        repaired,
+      };
+    }
+  }
+
+  // 3. Plain-text / unknown content: NEVER rename to .pdf
+  const extSpec = FORMAT_BY_EXT.get(ext);
+  if (signature === 'text') {
+    if (extSpec && TEXT_COMPATIBLE_EXTENSIONS.has(extSpec.ext)) {
+      return {
+        filename: originalName,
+        mimeType: extSpec.mimeType,
+        kind: extSpec.kind,
+        signature,
+        repaired:
+          Boolean(cleanDeclared) &&
+          cleanDeclared !== extSpec.mimeType &&
+          !(extSpec.aliases?.includes(cleanDeclared)),
+      };
+    }
+    return {
+      filename: originalName,
+      mimeType: 'text/plain',
+      kind: 'doc',
+      signature,
+      repaired: cleanDeclared !== 'text/plain',
+    };
+  }
+
+  const fallbackMime =
+    cleanDeclared && cleanDeclared !== 'application/octet-stream'
+      ? cleanDeclared
+      : extSpec?.mimeType ?? 'application/octet-stream';
+  return {
+    filename: originalName,
+    mimeType: fallbackMime,
+    kind: inferKindFromMimeAndName(fallbackMime, originalName),
+    signature,
+    repaired: false,
+  };
+}
+
 export function getPreviewStrategy(
   mimeType: string | undefined,
   filename: string
 ): AttachmentPreviewStrategy {
   const cleanMime = (mimeType ?? '').split(';')[0].trim().toLowerCase();
+  const ext = extractFileExtension(filename);
+  const extSpec = FORMAT_BY_EXT.get(ext);
+
   if (cleanMime === 'application/pdf') return 'new-tab';
   if (
     cleanMime === 'image/jpeg' ||
@@ -651,10 +873,18 @@ export function getPreviewStrategy(
     cleanMime === 'application/json' ||
     cleanMime === 'text/markdown'
   ) {
+    // If metadata mistakenly labeled a binary extension (e.g. .pdf, .png, .docx) as text/plain,
+    // defer to the extension's strategy until actual magic bytes are inspected.
+    if (
+      cleanMime === 'text/plain' &&
+      extSpec &&
+      !TEXT_COMPATIBLE_EXTENSIONS.has(extSpec.ext)
+    ) {
+      return extSpec.strategy;
+    }
     return 'text';
   }
-  const ext = extractFileExtension(filename);
-  return FORMAT_BY_EXT.get(ext)?.strategy ?? 'download';
+  return extSpec?.strategy ?? 'download';
 }
 
 export async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
@@ -744,7 +974,7 @@ export function decodeLegacyPayloadToBytes(attachment: Attachment): {
     const body = payload.slice(commaIdx + 1);
     const isBase64 = /;base64/i.test(header);
     const headerMime = header.split(';')[0]?.trim().toLowerCase();
-    const resolvedMime =
+    const rawMime =
       headerMime ||
       attachment.mimeType ||
       inferMimeTypeFromFilename(attachment.originalName ?? attachment.name);
@@ -756,7 +986,14 @@ export function decodeLegacyPayloadToBytes(attachment: Attachment): {
     if (bytes.byteLength === 0) {
       throw new AttachmentError('EMPTY_FILE', 'Il file decodificato risulta vuoto.');
     }
-    return { bytes, mimeType: resolvedMime };
+
+    const reconciled = reconcileRetrievedAttachmentFormat({
+      attachmentId: attachment.id,
+      originalName: attachment.originalName ?? attachment.name,
+      declaredMime: rawMime,
+      bytes,
+    });
+    return { bytes, mimeType: reconciled.mimeType };
   }
 
   // Raw Base64 legacy string without "data:" prefix
@@ -764,11 +1001,17 @@ export function decodeLegacyPayloadToBytes(attachment: Attachment): {
   if (bytes.byteLength === 0) {
     throw new AttachmentError('EMPTY_FILE', 'Il file decodificato risulta vuoto.');
   }
-  return {
-    bytes,
-    mimeType:
+  const reconciled = reconcileRetrievedAttachmentFormat({
+    attachmentId: attachment.id,
+    originalName: attachment.originalName ?? attachment.name,
+    declaredMime:
       attachment.mimeType ||
       inferMimeTypeFromFilename(attachment.originalName ?? attachment.name),
+    bytes,
+  });
+  return {
+    bytes,
+    mimeType: reconciled.mimeType,
   };
 }
 

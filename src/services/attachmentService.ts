@@ -19,6 +19,7 @@ import {
   AttachmentError,
   attachmentHasBinarySource,
   AttachmentPreviewStrategy,
+  buildContentDispositionAttachment,
   computeSha256Hex,
   decodeBase64ToBytes,
   decodeLegacyPayloadToBytes,
@@ -28,8 +29,10 @@ import {
   FIRESTORE_CHUNKS_MAX_BYTES,
   FIRESTORE_INLINE_MAX_BYTES,
   getPreviewStrategy,
+  inferKindFromMimeAndName,
   inferMimeTypeFromFilename,
   logAttachmentEvent,
+  reconcileRetrievedAttachmentFormat,
   validateAndSanitizeFilename,
   validateFileTypeAndBytes,
 } from '../utils/attachmentUtils';
@@ -38,6 +41,7 @@ import { formatFileSize } from '../utils/taskHelpers';
 export interface StorageObjectMetadata {
   size: number;
   contentType?: string;
+  contentDisposition?: string;
   customMetadata?: Record<string, string>;
   downloadUrl?: string;
 }
@@ -62,6 +66,7 @@ export interface StorageDriver {
     bytes: Uint8Array,
     metadata: {
       contentType: string;
+      contentDisposition?: string;
       customMetadata?: Record<string, string>;
     },
     options?: UploadControlOptions
@@ -304,6 +309,9 @@ export const firebaseStorageDriver: StorageDriver = {
     const storageRef = ref(storage, path);
     const uploadTask = uploadBytesResumable(storageRef, bytes, {
       contentType: metadata.contentType,
+      ...(metadata.contentDisposition
+        ? { contentDisposition: metadata.contentDisposition }
+        : {}),
       customMetadata: metadata.customMetadata,
     });
 
@@ -445,6 +453,7 @@ export const firebaseStorageDriver: StorageDriver = {
               resolveOnce({
                 size: meta.size,
                 contentType: meta.contentType,
+                contentDisposition: meta.contentDisposition,
                 customMetadata: meta.customMetadata,
                 downloadUrl,
               });
@@ -467,6 +476,7 @@ export const firebaseStorageDriver: StorageDriver = {
     return {
       size: meta.size,
       contentType: meta.contentType,
+      contentDisposition: meta.contentDisposition,
       customMetadata: meta.customMetadata,
     };
   },
@@ -696,12 +706,18 @@ export async function uploadPreparedAttachment(
     prepared.storageName
   );
 
+  const contentDisposition = buildContentDispositionAttachment(
+    prepared.originalName,
+    prepared.storageName
+  );
+
   try {
     const uploadedMeta = await driver.uploadBytes(
       storagePath,
       prepared.bytes,
       {
         contentType: prepared.mimeType,
+        contentDisposition,
         customMetadata: {
           ownerUid: uid,
           taskId,
@@ -878,10 +894,16 @@ export async function fetchAttachmentBytes(
     if (bytes.byteLength === 0) {
       throw new AttachmentError('EMPTY_FILE', 'Il file allegato è vuoto.');
     }
+    const reconciled = reconcileRetrievedAttachmentFormat({
+      attachmentId: attachment.id,
+      originalName: attachment.pendingUpload.originalName,
+      declaredMime: attachment.pendingUpload.mimeType,
+      bytes,
+    });
     return {
       bytes,
-      mimeType: attachment.pendingUpload.mimeType,
-      originalName: attachment.pendingUpload.originalName,
+      mimeType: reconciled.mimeType,
+      originalName: reconciled.filename,
       sizeBytes: bytes.byteLength,
       sha256: attachment.pendingUpload.sha256,
       source: 'memory',
@@ -960,15 +982,27 @@ export async function fetchAttachmentBytes(
         );
       }
 
-      const resolvedMime =
+      const candidateName =
+        remoteMeta.customMetadata?.originalName
+          ? validateAndSanitizeFilename(remoteMeta.customMetadata.originalName).originalName
+          : originalName;
+      const preferredName =
+        attachment.originalName || attachment.name ? originalName : candidateName;
+      const rawDeclaredMime =
         attachment.mimeType ||
         remoteMeta.contentType ||
-        inferMimeTypeFromFilename(originalName);
+        inferMimeTypeFromFilename(preferredName);
+      const reconciled = reconcileRetrievedAttachmentFormat({
+        attachmentId: attachment.id,
+        originalName: preferredName,
+        declaredMime: rawDeclaredMime,
+        bytes,
+      });
 
       return {
         bytes,
-        mimeType: resolvedMime,
-        originalName,
+        mimeType: reconciled.mimeType,
+        originalName: reconciled.filename,
         sizeBytes: bytes.byteLength,
         sha256: actualSha256,
         source: 'storage',
@@ -1079,11 +1113,18 @@ export async function fetchAttachmentBytes(
       );
     }
 
+    const reconciled = reconcileRetrievedAttachmentFormat({
+      attachmentId: attachment.id,
+      originalName,
+      declaredMime:
+        attachment.mimeType || inferMimeTypeFromFilename(originalName),
+      bytes: assembled,
+    });
+
     return {
       bytes: assembled,
-      mimeType:
-        attachment.mimeType || inferMimeTypeFromFilename(originalName),
-      originalName,
+      mimeType: reconciled.mimeType,
+      originalName: reconciled.filename,
       sizeBytes: assembled.byteLength,
       sha256: actualSha256,
       source: 'firestore-chunks',
@@ -1112,18 +1153,25 @@ export async function fetchAttachmentBytes(
         );
       }
 
+      const reconciled = reconcileRetrievedAttachmentFormat({
+        attachmentId: attachment.id,
+        originalName,
+        declaredMime: mimeType,
+        bytes,
+      });
+
       logAttachmentEvent({
         attachmentId: attachment.id,
         operation: 'legacy-decode',
         sizeBytes: bytes.byteLength,
-        mimeType,
+        mimeType: reconciled.mimeType,
         outcome: 'success',
       });
 
       return {
         bytes,
-        mimeType,
-        originalName,
+        mimeType: reconciled.mimeType,
+        originalName: reconciled.filename,
         sizeBytes: bytes.byteLength,
         sha256: actualSha256,
         source: 'legacy-data-uri',
@@ -1181,19 +1229,21 @@ export function triggerBlobDownload(
   if (blob.size === 0) {
     throw new AttachmentError('EMPTY_FILE', 'Il file da scaricare è vuoto.');
   }
+  const { originalName: safeFilename } = validateAndSanitizeFilename(filename);
   const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = objectUrl;
-  link.download = filename;
+  link.download = safeFilename;
+  link.rel = 'noopener';
   link.style.display = 'none';
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
 
-  // Release temporary object URL after the browser initiates the download
+  // Release temporary object URL after the browser completes reading the Blob
   window.setTimeout(() => {
     URL.revokeObjectURL(objectUrl);
-  }, 1500);
+  }, 10000);
 }
 
 /**
@@ -1387,7 +1437,7 @@ export async function cloneAttachmentForDuplication(
         mimeType: retrieved.mimeType,
         sizeBytes: retrieved.sizeBytes,
         sizeLabel: formatFileSize(retrieved.sizeBytes),
-        kind: attachment.kind,
+        kind: inferKindFromMimeAndName(retrieved.mimeType, originalName),
         sha256: retrieved.sha256,
       },
     };

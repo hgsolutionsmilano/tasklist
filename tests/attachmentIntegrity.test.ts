@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   cloneAttachmentForDuplication,
   deleteAttachmentBinary,
+  downloadAttachment,
   fetchAttachmentBytes,
   loadAttachmentPreview,
   prepareAttachmentFile,
@@ -49,6 +50,7 @@ function createInMemoryStorageDriver(): {
       const meta: StorageObjectMetadata = {
         size: copy.byteLength,
         contentType: metadata.contentType,
+        contentDisposition: metadata.contentDisposition,
         customMetadata: metadata.customMetadata,
       };
       objects.set(path, { bytes: copy, meta });
@@ -476,5 +478,275 @@ test('Diagnostic logging records metadata only and never logs file bytes or sens
     assert.equal(logs[0].outcome, 'success');
   } finally {
     unsub();
+  }
+});
+
+function installMockBrowserDownloadHarness() {
+  const capturedDownloads: Array<{
+    filename: string;
+    blob: Blob;
+    objectUrl: string;
+  }> = [];
+  const blobByUrl = new Map<string, Blob>();
+  let urlCounter = 0;
+
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevCreateObjectURL = URL.createObjectURL;
+  const prevRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = ((blob: Blob) => {
+    urlCounter += 1;
+    const url = `blob:test-download-${urlCounter}`;
+    blobByUrl.set(url, blob);
+    return url;
+  }) as typeof URL.createObjectURL;
+
+  URL.revokeObjectURL = ((url: string) => {
+    blobByUrl.delete(url);
+  }) as typeof URL.revokeObjectURL;
+
+  (globalThis as Record<string, unknown>).window = {
+    setTimeout: (() => 1) as unknown as typeof window.setTimeout,
+  };
+
+  (globalThis as Record<string, unknown>).document = {
+    body: {
+      appendChild: () => undefined,
+      removeChild: () => undefined,
+    },
+    createElement: (tag: string) => {
+      if (tag !== 'a') throw new Error(`Unexpected tag ${tag}`);
+      const anchor = {
+        href: '',
+        download: '',
+        rel: '',
+        style: { display: '' },
+        click() {
+          const blob = blobByUrl.get(this.href);
+          if (!blob) throw new Error('Missing Blob for download URL');
+          capturedDownloads.push({
+            filename: this.download,
+            blob,
+            objectUrl: this.href,
+          });
+        },
+      };
+      return anchor;
+    },
+  };
+
+  return {
+    capturedDownloads,
+    restore() {
+      URL.createObjectURL = prevCreateObjectURL;
+      URL.revokeObjectURL = prevRevokeObjectURL;
+      if (prevDocument === undefined) {
+        delete (globalThis as Record<string, unknown>).document;
+      } else {
+        (globalThis as Record<string, unknown>).document = prevDocument;
+      }
+      if (prevWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = prevWindow;
+      }
+    },
+  };
+}
+
+test('PDF & multi-format downloadAction preserves exact extension (.pdf, never .txt), MIME, Content-Disposition, and SHA-256', async () => {
+  const { driver, objects } = createInMemoryStorageDriver();
+  const harness = installMockBrowserDownloadHarness();
+
+  try {
+    const targetFormats = [
+      {
+        filename: 'Documento attività Q4 (èàìòù).pdf',
+        browserMime: 'application/pdf',
+        expectedMime: 'application/pdf',
+        expectedExt: '.pdf',
+        bytes: concatBytes(
+          bytesFromAscii('%PDF-1.7\n%'),
+          BINARY_TAIL,
+          bytesFromAscii('\n%%EOF')
+        ),
+      },
+      {
+        filename: 'Scansione_Fattura.PDF',
+        browserMime: 'text/plain', // Browser mislabeling a real %PDF- file
+        expectedMime: 'application/pdf',
+        expectedExt: '.PDF',
+        bytes: concatBytes(
+          new Uint8Array([0xef, 0xbb, 0xbf]), // UTF-8 BOM before %PDF-
+          bytesFromAscii('%PDF-1.5\n'),
+          BINARY_TAIL
+        ),
+      },
+      {
+        filename: 'Foto_Ricevuta.jpg',
+        browserMime: 'image/jpeg',
+        expectedMime: 'image/jpeg',
+        expectedExt: '.jpg',
+        bytes: concatBytes(
+          new Uint8Array([0xff, 0xd8, 0xff, 0xe0]),
+          BINARY_TAIL,
+          new Uint8Array([0xff, 0xd9])
+        ),
+      },
+      {
+        filename: 'Screenshot_App.png',
+        browserMime: 'image/png',
+        expectedMime: 'image/png',
+        expectedExt: '.png',
+        bytes: concatBytes(
+          new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+          BINARY_TAIL
+        ),
+      },
+      {
+        filename: 'Contratto_Finale.docx',
+        browserMime: '',
+        expectedMime:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        expectedExt: '.docx',
+        bytes: concatBytes(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), BINARY_TAIL),
+      },
+      {
+        filename: 'Foglio_Budget.xlsx',
+        browserMime: 'application/octet-stream',
+        expectedMime:
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        expectedExt: '.xlsx',
+        bytes: concatBytes(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), BINARY_TAIL),
+      },
+      {
+        filename: 'Note_Testuali.txt',
+        browserMime: 'text/plain',
+        expectedMime: 'text/plain',
+        expectedExt: '.txt',
+        bytes: new TextEncoder().encode('Contenuto testuale legittimo € 100.\n'),
+      },
+    ];
+
+    for (const item of targetFormats) {
+      const originalSha = await computeSha256Hex(item.bytes);
+      const prepared = await prepareAttachmentFile(
+        makeMockFile(item.filename, item.bytes, item.browserMime)
+      );
+      assert.equal(prepared.mimeType, item.expectedMime);
+      assert.equal(prepared.originalName, item.filename);
+
+      const stored = await uploadPreparedAttachment(
+        'uid-dl',
+        'task-dl',
+        prepared,
+        driver
+      );
+      const storedObj = objects.get(stored.storagePath!)!;
+      assert.equal(storedObj.meta.contentType, item.expectedMime);
+      assert.ok(
+        storedObj.meta.contentDisposition?.startsWith('attachment; filename="'),
+        `${item.filename}: missing attachment Content-Disposition`
+      );
+      assert.ok(
+        storedObj.meta.contentDisposition?.includes("filename*=UTF-8''"),
+        `${item.filename}: missing RFC 5987 UTF-8 filename*`
+      );
+
+      const retrieved = await downloadAttachment(stored, 'uid-dl', driver);
+      const dl = harness.capturedDownloads[harness.capturedDownloads.length - 1];
+
+      assert.equal(dl.filename, item.filename);
+      assert.ok(dl.filename.endsWith(item.expectedExt));
+      if (item.expectedExt.toLowerCase() === '.pdf') {
+        assert.equal(dl.filename.toLowerCase().endsWith('.txt'), false);
+        assert.equal(dl.blob.type, 'application/pdf');
+        const downloadedBytes = new Uint8Array(await dl.blob.arrayBuffer());
+        assert.ok(
+          new TextDecoder('ascii').decode(downloadedBytes.subarray(0, 16)).includes('%PDF-')
+        );
+      } else {
+        assert.equal(dl.blob.type, item.expectedMime);
+      }
+
+      const downloadedBytes = new Uint8Array(await dl.blob.arrayBuffer());
+      const downloadedSha = await computeSha256Hex(downloadedBytes);
+      assert.equal(downloadedSha, originalSha);
+      assert.equal(retrieved.sha256, originalSha);
+    }
+  } finally {
+    harness.restore();
+  }
+});
+
+test('Historical mis-labeled PDF attachments (text/plain MIME or .pdf.txt) recover as .pdf while genuine .txt stays .txt', async () => {
+  const { driver } = createInMemoryStorageDriver();
+  const harness = installMockBrowserDownloadHarness();
+
+  try {
+    const pdfBytes = concatBytes(
+      bytesFromAscii('%PDF-1.7\n%'),
+      BINARY_TAIL,
+      bytesFromAscii('\n%%EOF')
+    );
+    const pdfSha = await computeSha256Hex(pdfBytes);
+    const pdfB64 = Buffer.from(pdfBytes).toString('base64');
+
+    // Historical inline Data URI saved with text/plain MIME and spurious .pdf.txt name
+    const legacyBadPdf: Attachment = {
+      id: 'hist-pdf-1',
+      uid: 'ownerA',
+      name: 'Report_Storico.pdf.txt',
+      originalName: 'Report_Storico.pdf.txt',
+      mimeType: 'text/plain',
+      sizeBytes: pdfBytes.byteLength,
+      sizeLabel: '1 KB',
+      kind: 'doc',
+      sha256: pdfSha,
+      dataUrl: `data:text/plain;base64,${pdfB64}`,
+    };
+
+    const preview = await loadAttachmentPreview(legacyBadPdf, 'ownerA', driver);
+    assert.equal(preview.strategy, 'new-tab');
+    assert.equal(preview.mimeType, 'application/pdf');
+    assert.equal(preview.originalName, 'Report_Storico.pdf');
+    preview.cleanup();
+
+    await downloadAttachment(legacyBadPdf, 'ownerA', driver);
+    const dl1 = harness.capturedDownloads[harness.capturedDownloads.length - 1];
+    assert.equal(dl1.filename, 'Report_Storico.pdf');
+    assert.equal(dl1.blob.type, 'application/pdf');
+    assert.equal(
+      await computeSha256Hex(new Uint8Array(await dl1.blob.arrayBuffer())),
+      pdfSha
+    );
+
+    // Genuine plain text file mis-labeled as application/pdf MUST NOT be renamed to .pdf
+    const txtBytes = new TextEncoder().encode('Solo testo semplice non PDF.');
+    const txtSha = await computeSha256Hex(txtBytes);
+    const mislabeledTxt: Attachment = {
+      id: 'hist-txt-1',
+      uid: 'ownerA',
+      name: 'appunti_veri.txt',
+      originalName: 'appunti_veri.txt',
+      mimeType: 'application/pdf',
+      sizeBytes: txtBytes.byteLength,
+      sizeLabel: '1 KB',
+      kind: 'pdf',
+      sha256: txtSha,
+      dataUrl: `data:application/pdf;base64,${Buffer.from(txtBytes).toString('base64')}`,
+    };
+
+    await downloadAttachment(mislabeledTxt, 'ownerA', driver);
+    const dl2 = harness.capturedDownloads[harness.capturedDownloads.length - 1];
+    assert.equal(dl2.filename, 'appunti_veri.txt');
+    assert.equal(dl2.blob.type, 'text/plain');
+    assert.equal(
+      await computeSha256Hex(new Uint8Array(await dl2.blob.arrayBuffer())),
+      txtSha
+    );
+  } finally {
+    harness.restore();
   }
 });

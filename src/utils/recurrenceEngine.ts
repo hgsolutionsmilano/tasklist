@@ -5,6 +5,10 @@ import {
   RecurrenceUnit,
   Task,
 } from '../types';
+import {
+  inferKindFromMimeAndName,
+  inferMimeTypeFromFilename,
+} from './attachmentUtils';
 
 export const APP_TODAY_ISO = '2026-12-01'; // Mar 1 Dic 2026
 
@@ -702,6 +706,7 @@ export function buildNextOccurrenceDraft(params: {
         typeof att.chunkCount === 'number' &&
         att.chunkCount > 0;
       const isSharedBinary = isStorageBacked || isChunkBacked;
+      const resolvedMime = att.mimeType || inferMimeTypeFromFilename(displayName);
       return {
         id: att.id,
         uid: att.uid,
@@ -709,10 +714,10 @@ export function buildNextOccurrenceDraft(params: {
         name: displayName,
         originalName: displayName,
         storageName: att.storageName,
-        mimeType: att.mimeType,
+        mimeType: resolvedMime,
         sizeBytes: att.sizeBytes,
         sizeLabel: att.sizeLabel,
-        kind: att.kind,
+        kind: att.kind || inferKindFromMimeAndName(resolvedMime, displayName),
         storagePath: att.storagePath,
         storageMode: att.storageMode,
         chunkCount: att.chunkCount,

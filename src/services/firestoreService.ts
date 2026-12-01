@@ -30,7 +30,9 @@ import {
 } from '../types';
 import {
   AttachmentError,
+  extractFileExtension,
   FIRESTORE_INLINE_MAX_BYTES,
+  inferKindFromMimeAndName,
   inferMimeTypeFromFilename,
   logAttachmentEvent,
   mapFirestoreAttachmentError,
@@ -182,11 +184,50 @@ function buildTaskDocumentPayload(
   return base;
 }
 
+const NON_TEXT_BINARY_EXTENSIONS = new Set([
+  'pdf',
+  'jpg',
+  'jpeg',
+  'png',
+  'gif',
+  'webp',
+  'docx',
+  'xlsx',
+  'pptx',
+  'doc',
+  'xls',
+  'ppt',
+  'zip',
+  'odt',
+  'ods',
+]);
+
+function resolveStoredAttachmentMime(
+  rawMime: unknown,
+  displayName: string
+): string {
+  const clean =
+    typeof rawMime === 'string'
+      ? rawMime.split(';')[0].trim().toLowerCase()
+      : '';
+  const inferred = inferMimeTypeFromFilename(displayName);
+  const ext = extractFileExtension(displayName);
+  if (
+    !clean ||
+    clean === 'application/octet-stream' ||
+    (clean === 'text/plain' && NON_TEXT_BINARY_EXTENSIONS.has(ext))
+  ) {
+    return inferred;
+  }
+  return clean;
+}
+
 function buildAttachmentDocumentPayload(uid: string, taskId: string, att: Attachment) {
   const displayName = clampStr(
     att.originalName || att.name || 'allegato',
     BLUEPRINT_LIMITS.ATTACHMENT_NAME_MAX
   );
+  const normalizedMime = resolveStoredAttachmentMime(att.mimeType, displayName);
   // Do NOT duplicate binary payload in Firestore when backed by Firebase Storage
   const safeDataUrl =
     !att.storagePath &&
@@ -201,16 +242,13 @@ function buildAttachmentDocumentPayload(uid: string, taskId: string, att: Attach
     name: displayName,
     originalName: displayName,
     storageName: att.storageName ? clampStr(att.storageName, 180) : null,
-    mimeType: clampStr(
-      att.mimeType || inferMimeTypeFromFilename(displayName),
-      128
-    ),
+    mimeType: clampStr(normalizedMime, 128),
     sizeBytes: Math.max(
       0,
       Math.min(BLUEPRINT_LIMITS.ATTACHMENT_SIZE_BYTES_MAX, att.sizeBytes ?? 0)
     ),
     sizeLabel: clampStr(att.sizeLabel || '0 KB', 32),
-    kind: att.kind,
+    kind: att.kind || inferKindFromMimeAndName(normalizedMime, displayName),
     storagePath: att.storagePath ? clampStr(att.storagePath, 512) : null,
     sha256: att.sha256 ? clampStr(att.sha256, 64) : null,
     previewText: att.previewText
@@ -243,6 +281,11 @@ export function mapAttachmentSnapshot(
 ): Attachment {
   const data = d.data();
   const displayName = String(data.originalName ?? data.name ?? '');
+  const resolvedMime = resolveStoredAttachmentMime(data.mimeType, displayName);
+  const resolvedKind =
+    resolvedMime === 'application/pdf'
+      ? 'pdf'
+      : data.kind ?? inferKindFromMimeAndName(resolvedMime, displayName);
   const uploadedTs = data.uploadedAt ?? data.createdAt;
   const uploadedAt =
     uploadedTs instanceof Timestamp
@@ -258,13 +301,10 @@ export function mapAttachmentSnapshot(
     name: displayName,
     originalName: displayName,
     storageName: typeof data.storageName === 'string' ? data.storageName : undefined,
-    mimeType:
-      typeof data.mimeType === 'string'
-        ? data.mimeType
-        : inferMimeTypeFromFilename(displayName),
+    mimeType: resolvedMime,
     sizeBytes: typeof data.sizeBytes === 'number' ? data.sizeBytes : undefined,
     sizeLabel: String(data.sizeLabel ?? '0 KB'),
-    kind: data.kind ?? 'doc',
+    kind: resolvedKind,
     storagePath: typeof data.storagePath === 'string' ? data.storagePath : undefined,
     storageMode:
       data.storageMode === 'storage' ||

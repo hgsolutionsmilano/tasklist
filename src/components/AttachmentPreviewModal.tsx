@@ -6,6 +6,7 @@ import {
   loadAttachmentPreview,
 } from '../services/attachmentService';
 import { Attachment } from '../types';
+import { attachmentHasBinarySource } from '../utils/attachmentUtils';
 import { attachmentKindLabel } from '../utils/taskHelpers';
 import { Icon } from './Icon';
 
@@ -80,10 +81,11 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
 
   if (!attachment) return null;
 
-  const displayName = attachment.originalName ?? attachment.name;
+  const displayName = preview?.originalName ?? attachment.originalName ?? attachment.name;
+  const displayMime = preview?.mimeType ?? attachment.mimeType;
 
   const handleDownload = async () => {
-    if (preview?.isDemoPreviewOnly) {
+    if (preview?.isDemoPreviewOnly && !attachmentHasBinarySource(attachment)) {
       downloadDemoPreviewAsText(attachment);
       onToast?.('Nota dimostrativa esportata (.txt)');
       return;
@@ -97,8 +99,8 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
     setDownloading(true);
     setError(null);
     try {
-      await downloadAttachment(attachment, uid);
-      onToast?.(`Download avviato: ${displayName}`);
+      const retrieved = await downloadAttachment(attachment, uid);
+      onToast?.(`Download avviato: ${retrieved.originalName}`);
     } catch (err) {
       setError(
         err instanceof Error
@@ -129,7 +131,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
             </h3>
             <p className="font-mono text-mono-sm text-app-on-surface-variant tabular-nums">
               {attachment.sizeLabel} • {attachmentKindLabel(attachment.kind)}
-              {attachment.mimeType ? ` • ${attachment.mimeType}` : ''}
+              {displayMime ? ` • ${displayMime}` : ''}
             </p>
           </div>
           <button
