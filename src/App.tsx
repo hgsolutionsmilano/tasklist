@@ -1,0 +1,2117 @@
+import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import { collection, getDocs, query, where } from 'firebase/firestore';
+import React from 'react';
+import { AttachmentPreviewModal } from './components/AttachmentPreviewModal';
+import { AuthGateScreen } from './components/AuthGateScreen';
+import { DesktopInspector } from './components/DesktopInspector';
+import { DesktopTaskRow } from './components/DesktopTaskRow';
+import { Icon } from './components/Icon';
+import { MobileTaskDetail } from './components/MobileTaskDetail';
+import { MobileTaskRow } from './components/MobileTaskRow';
+import { QuickAddDesktopModal } from './components/QuickAddDesktopModal';
+import { QuickAddMobileSheet } from './components/QuickAddMobileSheet';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from './firebase';
+import {
+  addAttachmentToTaskInFirestore,
+  createTaskListInFirestore,
+  createTaskWithAttachments,
+  deleteTaskWithAttachmentsInFirestore,
+  ensureUserProvisioned,
+  removeAttachmentFromTaskInFirestore,
+  rescheduleOverdueTasksInFirestore,
+  resetDemoDataInFirestore,
+  subscribeLists,
+  subscribePreferences,
+  subscribeTaskAttachments,
+  subscribeTasks,
+  toggleTaskCompletedInFirestore,
+  updatePreferencesInFirestore,
+  updateTaskDetailsInFirestore,
+} from './services/firestoreService';
+import {
+  Attachment,
+  FilterMode,
+  ListColorToken,
+  MobileTab,
+  NavDestination,
+  RecurrenceRule,
+  SortMode,
+  Task,
+  TaskList,
+} from './types';
+import {
+  addDaysIso,
+  buildRecurrenceLabel,
+  detectNaturalRecurrence,
+  formatDayHeader,
+  formatFileSize,
+  getListColorClasses,
+  inferAttachmentKind,
+  isOverdue,
+  isWithinNext7Days,
+  TODAY_ISO,
+} from './utils/taskHelpers';
+
+const PRIORITY_RANK: Record<Task['priority'], number> = {
+  high: 0,
+  medium: 1,
+  low: 2,
+  none: 3,
+};
+
+export default function App() {
+  const [authReady, setAuthReady] = React.useState(false);
+  const [user, setUser] = React.useState<User | null>(null);
+  const [authLoading, setAuthLoading] = React.useState(false);
+  const [authError, setAuthError] = React.useState<string | null>(null);
+  const [syncReady, setSyncReady] = React.useState(false);
+  const [asyncError, setAsyncError] = React.useState<Error | null>(null);
+
+  if (asyncError) {
+    throw asyncError;
+  }
+
+  const [rawTasks, setRawTasks] = React.useState<Omit<Task, 'attachments'>[]>([]);
+  const [attachmentsByTaskId, setAttachmentsByTaskId] = React.useState<
+    Record<string, Attachment[]>
+  >({});
+  const [lists, setLists] = React.useState<TaskList[]>([]);
+  const [darkMode, setDarkMode] = React.useState<boolean>(false);
+
+  const [destination, setDestination] = React.useState<NavDestination>({
+    kind: 'smart',
+    id: 'oggi',
+  });
+  const [mobileTab, setMobileTab] = React.useState<MobileTab>('oggi');
+  const [mobileSelectedListId, setMobileSelectedListId] = React.useState<string | null>(
+    null
+  );
+  const [mobileCalendarDay, setMobileCalendarDay] = React.useState<string>(TODAY_ISO);
+
+  const [selectedTaskId, setSelectedTaskId] = React.useState<string | null>(
+    'task-today-1'
+  );
+  const [mobileDetailTaskId, setMobileDetailTaskId] = React.useState<string | null>(
+    null
+  );
+
+  const [searchQuery, setSearchQuery] = React.useState('');
+  const [mobileSearchOpen, setMobileSearchOpen] = React.useState(false);
+
+  const [sortMode, setSortMode] = React.useState<SortMode>('manual');
+  const [filterMode, setFilterMode] = React.useState<FilterMode>('all');
+  const [showSortPopover, setShowSortPopover] = React.useState(false);
+
+  const [showNotifications, setShowNotifications] = React.useState(false);
+  const [showProfileMenu, setShowProfileMenu] = React.useState(false);
+  const [showMobileMoreMenu, setShowMobileMoreMenu] = React.useState(false);
+
+  const [addingList, setAddingList] = React.useState(false);
+  const [newListName, setNewListName] = React.useState('');
+  const [newListColor, setNewListColor] = React.useState<ListColorToken>('primary');
+
+  // Inline quick add bar state
+  const [inlineTitle, setInlineTitle] = React.useState('');
+  const [inlineRecurrence, setInlineRecurrence] = React.useState<RecurrenceRule>(
+    buildRecurrenceLabel('none')
+  );
+  const [inlineAttachments, setInlineAttachments] = React.useState<Attachment[]>([]);
+  const [showInlineRecurrenceMenu, setShowInlineRecurrenceMenu] = React.useState(false);
+  const inlineFileInputRef = React.useRef<HTMLInputElement>(null);
+
+  // Modals
+  const [desktopModalOpen, setDesktopModalOpen] = React.useState(false);
+  const [mobileSheetOpen, setMobileSheetOpen] = React.useState(false);
+  const [previewAttachment, setPreviewAttachment] = React.useState<Attachment | null>(
+    null
+  );
+
+  // Toast feedback
+  const [toastMessage, setToastMessage] = React.useState<string | null>(null);
+  const toastTimerRef = React.useRef<number | null>(null);
+
+  const showToast = React.useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 2800);
+  }, []);
+
+  // Sync dark class
+  React.useEffect(() => {
+    if (darkMode) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [darkMode]);
+
+  // Listen to Firebase Auth state
+  React.useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      setUser(firebaseUser);
+      setAuthReady(true);
+      if (!firebaseUser) {
+        setRawTasks([]);
+        setLists([]);
+        setAttachmentsByTaskId({});
+        setSyncReady(false);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  // Provision user and subscribe to Firestore collections once signed in
+  React.useEffect(() => {
+    if (!authReady || !user) return;
+    let active = true;
+    let unsubPrefs: (() => void) | undefined;
+    let unsubLists: (() => void) | undefined;
+    let unsubTasks: (() => void) | undefined;
+
+    (async () => {
+      try {
+        await ensureUserProvisioned(user);
+        if (!active) return;
+
+        unsubPrefs = subscribePreferences(user.uid, (prefs) => {
+          setDarkMode(prefs.theme === 'dark');
+          setSortMode(prefs.defaultSort);
+        });
+        unsubLists = subscribeLists(user.uid, (items) => {
+          setLists(items);
+        });
+        unsubTasks = subscribeTasks(user.uid, (items) => {
+          setRawTasks(items);
+          setSyncReady(true);
+          setSelectedTaskId((prev) => {
+            if (prev && items.some((t) => t.id === prev)) return prev;
+            return items.find((t) => !t.completed)?.id ?? items[0]?.id ?? null;
+          });
+        });
+      } catch (err) {
+        if (active) {
+          setAsyncError(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubPrefs?.();
+      unsubLists?.();
+      unsubTasks?.();
+    };
+  }, [authReady, user]);
+
+  // Real-time subscription for currently inspected task attachments
+  const activeDetailTaskId = mobileDetailTaskId ?? selectedTaskId;
+  React.useEffect(() => {
+    if (!user || !activeDetailTaskId) return;
+    const unsub = subscribeTaskAttachments(user.uid, activeDetailTaskId, (atts) => {
+      setAttachmentsByTaskId((prev) => ({
+        ...prev,
+        [activeDetailTaskId]: atts,
+      }));
+    });
+    return () => unsub();
+  }, [user, activeDetailTaskId]);
+
+  // Hydrate attachment metadata for tasks with attachmentCount > 0 (for search)
+  React.useEffect(() => {
+    if (!user || rawTasks.length === 0) return;
+    const missing = rawTasks.filter(
+      (t) => (t.attachmentCount ?? 0) > 0 && attachmentsByTaskId[t.id] === undefined
+    );
+    if (missing.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      for (const t of missing) {
+        const path = `users/${user.uid}/tasks/${t.id}/attachments`;
+        try {
+          const snap = await getDocs(
+            query(
+              collection(db, 'users', user.uid, 'tasks', t.id, 'attachments'),
+              where('uid', '==', user.uid)
+            )
+          );
+          if (cancelled) return;
+          const items: Attachment[] = snap.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              name: String(data.name ?? ''),
+              sizeBytes:
+                typeof data.sizeBytes === 'number' ? data.sizeBytes : undefined,
+              sizeLabel: String(data.sizeLabel ?? '0 KB'),
+              kind: data.kind ?? 'doc',
+              previewText: data.previewText ?? undefined,
+              dataUrl: data.inlinePreviewDataUrl ?? undefined,
+            };
+          });
+          setAttachmentsByTaskId((prev) => ({ ...prev, [t.id]: items }));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.LIST, path);
+        }
+      }
+    })().catch((err) => {
+      if (!cancelled) {
+        setAsyncError(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, rawTasks, attachmentsByTaskId]);
+
+  // Combine tasks with loaded attachments
+  const tasks: Task[] = React.useMemo(
+    () =>
+      rawTasks.map((t) => ({
+        ...t,
+        attachments: attachmentsByTaskId[t.id] ?? [],
+      })),
+    [rawTasks, attachmentsByTaskId]
+  );
+
+  // Derived counts for sidebar
+  const counts = React.useMemo(() => {
+    const oggi = tasks.filter(
+      (t) => !t.completed && t.dueDate !== null && t.dueDate <= TODAY_ISO
+    ).length;
+    const prossimi7 = tasks.filter(
+      (t) => !t.completed && (isOverdue(t) || isWithinNext7Days(t.dueDate))
+    ).length;
+    const inbox = tasks.filter((t) => !t.completed && t.listId === null).length;
+    const ricorrenti = tasks.filter(
+      (t) => !t.completed && t.recurrence.type !== 'none'
+    ).length;
+    const byList: Record<string, number> = {};
+    for (const l of lists) {
+      byList[l.id] = tasks.filter((t) => !t.completed && t.listId === l.id).length;
+    }
+    return { oggi, prossimi7, inbox, ricorrenti, byList };
+  }, [tasks, lists]);
+
+  // Auth handlers
+  const handleSignIn = async () => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Impossibile completare l’accesso con Google.'
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setShowProfileMenu(false);
+    setShowMobileMoreMenu(false);
+    await signOut(auth);
+  };
+
+  // CRUD handlers backed by Firestore
+  const handleCreateTask = async (input: Omit<Task, 'id' | 'createdAtLabel'>) => {
+    if (!user) return;
+    try {
+      const id = await createTaskWithAttachments(user.uid, input);
+      setSelectedTaskId(id);
+      showToast(`Attività "${input.title}" aggiunta`);
+    } catch (err) {
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleUpdateTask = async (taskId: string, patch: Partial<Task>) => {
+    if (!user) return;
+    try {
+      await updateTaskDetailsInFirestore(user.uid, taskId, patch);
+    } catch (err) {
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleToggleComplete = async (taskId: string) => {
+    if (!user) return;
+    const target = tasks.find((t) => t.id === taskId);
+    if (!target) return;
+    try {
+      await toggleTaskCompletedInFirestore(user.uid, target);
+      if (!target.completed && target.recurrence.type !== 'none') {
+        showToast(
+          `Completata! Prossima occorrenza: ${
+            target.recurrence.nextOccurrence ?? target.recurrence.label
+          }`
+        );
+      }
+    } catch (err) {
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleDeleteTask = async (taskId: string) => {
+    if (!user) return;
+    try {
+      await deleteTaskWithAttachmentsInFirestore(user.uid, taskId);
+      if (selectedTaskId === taskId) {
+        const remaining = tasks.filter((t) => t.id !== taskId);
+        setSelectedTaskId(remaining[0]?.id ?? null);
+      }
+      showToast('Attività eliminata');
+    } catch (err) {
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleDuplicateTask = async (task: Task) => {
+    if (!user) return;
+    await handleCreateTask({
+      title: `${task.title} (copia)`,
+      notes: task.notes,
+      completed: false,
+      dueDate: task.dueDate,
+      dueTime: task.dueTime,
+      reminder: task.reminder,
+      listId: task.listId,
+      priority: task.priority,
+      recurrence: task.recurrence,
+      subtasks: task.subtasks,
+      attachments: task.attachments,
+    });
+  };
+
+  const handleAddAttachment = async (task: Task, att: Attachment) => {
+    if (!user) return;
+    try {
+      await addAttachmentToTaskInFirestore(user.uid, task, att);
+      showToast(`Allegato "${att.name}" aggiunto`);
+    } catch (err) {
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleRemoveAttachment = async (task: Task, attId: string) => {
+    if (!user) return;
+    try {
+      await removeAttachmentFromTaskInFirestore(user.uid, task, attId);
+      showToast('Allegato rimosso');
+    } catch (err) {
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleRescheduleOverdueToToday = async () => {
+    if (!user) return;
+    const overdueIds = tasks.filter((t) => isOverdue(t)).map((t) => t.id);
+    try {
+      await rescheduleOverdueTasksInFirestore(user.uid, overdueIds);
+      showToast('Attività scadute riprogrammate a oggi');
+    } catch (err) {
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleInlineAddSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = inlineTitle.trim();
+    if (!raw) return;
+
+    const { cleanedTitle, recurrence: detected } = detectNaturalRecurrence(raw);
+    const finalRecurrence =
+      inlineRecurrence.type !== 'none'
+        ? inlineRecurrence
+        : detected ?? buildRecurrenceLabel('none');
+
+    const defaultDueDate =
+      destination.kind === 'smart' && destination.id === 'inbox'
+        ? null
+        : TODAY_ISO;
+    const defaultListId =
+      destination.kind === 'list' ? destination.id : null;
+
+    await handleCreateTask({
+      title: cleanedTitle || raw,
+      notes: '',
+      completed: false,
+      dueDate: defaultDueDate,
+      listId: defaultListId,
+      priority: 'none',
+      recurrence: finalRecurrence,
+      subtasks: [],
+      attachments: inlineAttachments,
+    });
+
+    setInlineTitle('');
+    setInlineRecurrence(buildRecurrenceLabel('none'));
+    setInlineAttachments([]);
+    setShowInlineRecurrenceMenu(false);
+  };
+
+  const handleInlineFiles = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    Array.from(fileList).forEach((file) => {
+      const kind = inferAttachmentKind(file.name);
+      const baseAtt: Attachment = {
+        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name,
+        sizeBytes: file.size,
+        sizeLabel: formatFileSize(file.size),
+        kind,
+        previewText: `File locale allegato: ${file.name} (${formatFileSize(file.size)})`,
+      };
+      if (kind === 'image') {
+        const reader = new FileReader();
+        reader.onload = () => {
+          setInlineAttachments((prev) => [
+            ...prev,
+            {
+              ...baseAtt,
+              dataUrl: typeof reader.result === 'string' ? reader.result : undefined,
+            },
+          ]);
+        };
+        reader.readAsDataURL(file);
+      } else {
+        setInlineAttachments((prev) => [...prev, baseAtt]);
+      }
+    });
+  };
+
+  const handleAddList = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const trimmed = newListName.trim();
+    if (!trimmed) return;
+    try {
+      const id = await createTaskListInFirestore(
+        user.uid,
+        trimmed,
+        newListColor,
+        lists.length
+      );
+      setNewListName('');
+      setAddingList(false);
+      setDestination({ kind: 'list', id });
+      showToast(`Lista "${trimmed}" creata`);
+    } catch (err) {
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleToggleTheme = async () => {
+    const nextDark = !darkMode;
+    setDarkMode(nextDark);
+    setShowProfileMenu(false);
+    setShowMobileMoreMenu(false);
+    if (user) {
+      try {
+        await updatePreferencesInFirestore(user.uid, {
+          theme: nextDark ? 'dark' : 'light',
+        });
+      } catch (err) {
+        setAsyncError(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  };
+
+  const handleSetSortMode = async (mode: SortMode) => {
+    setSortMode(mode);
+    if (user) {
+      try {
+        await updatePreferencesInFirestore(user.uid, { defaultSort: mode });
+      } catch (err) {
+        setAsyncError(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  };
+
+  const handleResetDemo = async () => {
+    if (!user) return;
+    setShowProfileMenu(false);
+    setShowMobileMoreMenu(false);
+    try {
+      setAttachmentsByTaskId({});
+      await resetDemoDataInFirestore(user.uid);
+      setSelectedTaskId('task-today-1');
+      setDestination({ kind: 'smart', id: 'oggi' });
+      setMobileTab('oggi');
+      setSearchQuery('');
+      setFilterMode('all');
+      setSortMode('manual');
+      showToast('Dati iniziali ripristinati su Firestore');
+    } catch (err) {
+      setAsyncError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  // Helper to sort & filter task arrays
+  const applyFilterAndSort = React.useCallback(
+    (list: Task[]) => {
+      let filtered = list;
+      const q = searchQuery.trim().toLowerCase();
+      if (q) {
+        filtered = filtered.filter((t) => {
+          const listName =
+            lists.find((l) => l.id === t.listId)?.name.toLowerCase() ?? '';
+          return (
+            t.title.toLowerCase().includes(q) ||
+            t.notes.toLowerCase().includes(q) ||
+            listName.includes(q) ||
+            t.attachments.some((a) => a.name.toLowerCase().includes(q))
+          );
+        });
+      }
+      if (filterMode === 'with-attachments') {
+        filtered = filtered.filter(
+          (t) => Math.max(t.attachments.length, t.attachmentCount ?? 0) > 0
+        );
+      } else if (filterMode === 'recurring') {
+        filtered = filtered.filter((t) => t.recurrence.type !== 'none');
+      } else if (filterMode === 'high-priority') {
+        filtered = filtered.filter((t) => t.priority === 'high');
+      }
+
+      if (sortMode === 'manual') return filtered;
+      return [...filtered].sort((a, b) => {
+        if (sortMode === 'time') {
+          return (a.dueTime ?? '99:99').localeCompare(b.dueTime ?? '99:99');
+        }
+        if (sortMode === 'priority') {
+          return PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
+        }
+        return a.title.localeCompare(b.title, 'it');
+      });
+    },
+    [searchQuery, filterMode, sortMode, lists]
+  );
+
+  // Desktop center view title & sections
+  const currentViewTitle = React.useMemo(() => {
+    if (searchQuery.trim()) return `Ricerca: "${searchQuery.trim()}"`;
+    if (destination.kind === 'smart') {
+      switch (destination.id) {
+        case 'oggi':
+          return 'Oggi';
+        case 'prossimi-7':
+          return 'Prossimi 7 giorni';
+        case 'inbox':
+          return 'Posta in arrivo';
+        case 'ricorrenti':
+          return 'Ricorrenti';
+      }
+    }
+    return lists.find((l) => l.id === destination.id)?.name ?? 'Lista';
+  }, [destination, lists, searchQuery]);
+
+  // Task collections for Oggi view (shared by Desktop Oggi & Mobile Oggi)
+  const overdueTasks = React.useMemo(
+    () => applyFilterAndSort(tasks.filter((t) => isOverdue(t))),
+    [tasks, applyFilterAndSort]
+  );
+  const todayActiveTasks = React.useMemo(
+    () =>
+      applyFilterAndSort(
+        tasks.filter((t) => !t.completed && t.dueDate === TODAY_ISO)
+      ),
+    [tasks, applyFilterAndSort]
+  );
+  const todayCompletedTasks = React.useMemo(
+    () =>
+      applyFilterAndSort(
+        tasks.filter(
+          (t) =>
+            t.completed &&
+            (t.completedAt === TODAY_ISO || t.dueDate === TODAY_ISO)
+        )
+      ),
+    [tasks, applyFilterAndSort]
+  );
+
+  // Summary metrics for Mobile Oggi bar
+  const todayRemainingCount = overdueTasks.length + todayActiveTasks.length;
+  const todayCompletedCount = todayCompletedTasks.length;
+  const todayTotalCount = todayRemainingCount + todayCompletedCount;
+  const todayProgressPct =
+    todayTotalCount > 0
+      ? Math.round((todayCompletedCount / todayTotalCount) * 100)
+      : 0;
+
+  const selectedTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
+  const mobileDetailTask = tasks.find((t) => t.id === mobileDetailTaskId) ?? null;
+
+  const notificationTasks = React.useMemo(
+    () =>
+      tasks.filter(
+        (t) =>
+          !t.completed &&
+          (isOverdue(t) || (t.dueDate === TODAY_ISO && Boolean(t.reminder)))
+      ),
+    [tasks]
+  );
+
+  const next7Days = React.useMemo(
+    () => Array.from({ length: 7 }, (_, i) => addDaysIso(TODAY_ISO, i)),
+    []
+  );
+
+  const mobileHeaderTitle = React.useMemo(() => {
+    if (mobileTab === 'oggi') return 'Oggi';
+    if (mobileTab === 'calendario') return 'Calendario';
+    if (mobileTab === 'ricorrenti') return 'Ricorrenti';
+    if (mobileSelectedListId === 'inbox') return 'Posta in arrivo';
+    if (mobileSelectedListId) {
+      return lists.find((l) => l.id === mobileSelectedListId)?.name ?? 'Liste';
+    }
+    return 'Liste';
+  }, [mobileTab, mobileSelectedListId, lists]);
+
+  const listLookup = React.useCallback(
+    (listId: string | null) => lists.find((l) => l.id === listId) ?? null,
+    [lists]
+  );
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-app-surface text-app-on-surface flex items-center justify-center p-gutter-xl">
+        <div className="flex items-center gap-gutter-md text-app-on-surface-variant font-label text-label-lg">
+          <Icon name="sync" size={20} className="animate-spin text-app-primary" />
+          <span>Connessione a TempoList...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthGateScreen
+        loading={authLoading}
+        error={authError}
+        onSignIn={handleSignIn}
+      />
+    );
+  }
+
+  const userDisplayName = user.displayName || 'Utente TempoList';
+  const userInitial = userDisplayName.charAt(0).toUpperCase();
+
+  if (mobileDetailTask) {
+    return (
+      <>
+        <MobileTaskDetail
+          task={mobileDetailTask}
+          backLabel={mobileHeaderTitle}
+          lists={lists}
+          onBack={() => setMobileDetailTaskId(null)}
+          onUpdateTask={handleUpdateTask}
+          onToggleComplete={handleToggleComplete}
+          onDeleteTask={handleDeleteTask}
+          onPreviewAttachment={setPreviewAttachment}
+          onAddAttachment={handleAddAttachment}
+          onRemoveAttachment={handleRemoveAttachment}
+        />
+        <AttachmentPreviewModal
+          attachment={previewAttachment}
+          onClose={() => setPreviewAttachment(null)}
+        />
+      </>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-app-surface text-app-on-surface font-body">
+      {/* =====================================================================
+          DESKTOP 3-COLUMN WORKSPACE (lg+)
+         ===================================================================== */}
+      <div className="hidden lg:grid lg:grid-cols-[240px_1fr_380px] min-h-screen bg-app-surface">
+        {/* Left Navigation Rail */}
+        <aside className="bg-app-surface-container-low border-r border-app-outline-variant p-gutter-lg flex flex-col justify-between gap-gutter-xl min-h-screen sticky top-0 max-h-screen overflow-y-auto">
+          <div className="flex flex-col gap-gutter-xl">
+            {/* Brand & Notifications */}
+            <div className="flex items-center justify-between gap-gutter-sm relative">
+              <div className="flex items-center gap-gutter-sm">
+                <div className="w-8 h-8 rounded bg-app-primary text-app-on-primary flex items-center justify-center">
+                  <Icon name="check_circle" size={18} filled />
+                </div>
+                <span className="font-headline text-title-lg text-app-on-surface whitespace-nowrap">
+                  TempoList
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-label="Notifiche"
+                onClick={() => setShowNotifications((p) => !p)}
+                className="relative inline-flex items-center justify-center w-9 h-9 rounded text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-on-surface transition-colors cursor-pointer"
+              >
+                <Icon name="notifications" size={18} />
+                {notificationTasks.length > 0 && (
+                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-app-error" />
+                )}
+              </button>
+
+              {showNotifications && (
+                <div className="absolute left-0 top-full mt-2 z-30 w-64 p-gutter-md rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col gap-gutter-sm">
+                  <div className="flex items-center justify-between">
+                    <span className="font-title text-label-lg text-app-on-surface">
+                      Promemoria ({notificationTasks.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowNotifications(false)}
+                      className="text-app-on-surface-variant hover:text-app-on-surface cursor-pointer"
+                    >
+                      <Icon name="close" size={16} />
+                    </button>
+                  </div>
+                  {notificationTasks.length === 0 ? (
+                    <p className="font-body text-label-md text-app-on-surface-variant">
+                      Nessun promemoria attivo.
+                    </p>
+                  ) : (
+                    <div className="flex flex-col divide-y divide-app-outline-variant/50">
+                      {notificationTasks.map((nt) => (
+                        <button
+                          key={nt.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedTaskId(nt.id);
+                            setShowNotifications(false);
+                          }}
+                          className="py-2 text-left hover:bg-app-surface-container-low rounded px-1 cursor-pointer"
+                        >
+                          <p className="font-title text-label-md text-app-on-surface truncate">
+                            {nt.title}
+                          </p>
+                          <p className="font-label text-label-md text-app-error tabular-nums">
+                            {isOverdue(nt)
+                              ? 'Scaduta'
+                              : `${nt.dueTime ?? 'Oggi'} • ${nt.reminder}`}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Search */}
+            <label className="flex flex-col gap-gutter-xs">
+              <div className="relative flex items-center">
+                <Icon
+                  name="search"
+                  size={16}
+                  className="text-app-outline absolute left-gutter-md pointer-events-none"
+                />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Cerca attività o file..."
+                  className="w-full pl-9 pr-gutter-md py-gutter-xs rounded border border-app-outline-variant bg-app-surface-container-lowest text-app-on-surface placeholder:text-app-outline font-body text-body-md focus:border-app-primary focus:ring-1 focus:ring-app-primary focus:outline-none transition-colors"
+                />
+              </div>
+            </label>
+
+            {/* Primary Smart Views */}
+            <nav aria-label="Viste principali" className="flex flex-col gap-gutter-xs">
+              {(
+                [
+                  { id: 'oggi', label: 'Oggi', icon: 'today', count: counts.oggi },
+                  {
+                    id: 'prossimi-7',
+                    label: 'Prossimi 7 giorni',
+                    icon: 'date_range',
+                    count: counts.prossimi7,
+                  },
+                  {
+                    id: 'inbox',
+                    label: 'Posta in arrivo',
+                    icon: 'inbox',
+                    count: counts.inbox,
+                  },
+                  {
+                    id: 'ricorrenti',
+                    label: 'Ricorrenti',
+                    icon: 'repeat',
+                    count: counts.ricorrenti,
+                  },
+                ] as const
+              ).map((item) => {
+                const active =
+                  !searchQuery.trim() &&
+                  destination.kind === 'smart' &&
+                  destination.id === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setDestination({ kind: 'smart', id: item.id });
+                    }}
+                    className={`flex items-center justify-between px-gutter-md py-gutter-sm rounded font-label text-label-lg transition-colors duration-100 cursor-pointer ${
+                      active
+                        ? 'bg-app-primary-container text-app-on-primary-container'
+                        : 'text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-on-surface'
+                    }`}
+                  >
+                    <span className="flex items-center gap-gutter-md truncate">
+                      <Icon name={item.icon} size={18} filled={active} />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    <span className="font-mono text-mono-sm tabular-nums shrink-0">
+                      {item.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Custom Lists */}
+            <div className="flex flex-col gap-gutter-sm">
+              <div className="flex items-center justify-between px-gutter-md">
+                <span className="font-label text-label-md text-app-on-surface-variant">
+                  Liste
+                </span>
+                <button
+                  type="button"
+                  aria-label="Aggiungi lista"
+                  onClick={() => setAddingList((p) => !p)}
+                  className="text-app-outline hover:text-app-on-surface cursor-pointer"
+                >
+                  <Icon name="add" size={16} />
+                </button>
+              </div>
+
+              {addingList && (
+                <form
+                  onSubmit={handleAddList}
+                  className="px-gutter-sm py-gutter-sm rounded bg-app-surface-container-lowest border border-app-outline-variant flex flex-col gap-2"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newListName}
+                    onChange={(e) => setNewListName(e.target.value)}
+                    placeholder="Nome lista..."
+                    className="w-full px-2 py-1 rounded border border-app-outline-variant bg-app-surface-container-low text-body-md text-app-on-surface focus:border-app-primary focus:outline-none"
+                  />
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5">
+                      {(['primary', 'success', 'warning', 'tertiary', 'error'] as const).map(
+                        (c) => (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => setNewListColor(c)}
+                            aria-label={`Colore ${c}`}
+                            className={`w-4 h-4 rounded-full cursor-pointer ${
+                              getListColorClasses(c).dot
+                            } ${
+                              newListColor === c
+                                ? 'ring-2 ring-offset-1 ring-app-primary'
+                                : ''
+                            }`}
+                          />
+                        )
+                      )}
+                    </div>
+                    <button
+                      type="submit"
+                      className="px-2.5 py-1 rounded bg-app-primary text-app-on-primary text-label-md cursor-pointer"
+                    >
+                      Crea
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <nav
+                aria-label="Liste personali e lavoro"
+                className="flex flex-col gap-gutter-xs"
+              >
+                {lists.map((lst) => {
+                  const active =
+                    !searchQuery.trim() &&
+                    destination.kind === 'list' &&
+                    destination.id === lst.id;
+                  const colorCls = getListColorClasses(lst.color);
+                  return (
+                    <button
+                      key={lst.id}
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setDestination({ kind: 'list', id: lst.id });
+                      }}
+                      className={`flex items-center justify-between px-gutter-md py-gutter-xs rounded font-body text-body-md transition-colors duration-100 cursor-pointer ${
+                        active
+                          ? 'bg-app-primary-container text-app-on-primary-container font-medium'
+                          : 'text-app-on-surface hover:bg-app-surface-container'
+                      }`}
+                    >
+                      <span className="flex items-center gap-gutter-md truncate">
+                        <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${colorCls.dot}`} />
+                        <span className="truncate">{lst.name}</span>
+                      </span>
+                      <span className="font-mono text-mono-sm text-app-on-surface-variant tabular-nums shrink-0">
+                        {counts.byList[lst.id] ?? 0}
+                      </span>
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+          </div>
+
+          {/* Profile footer */}
+          <div className="pt-gutter-md border-t border-app-outline-variant relative">
+            <button
+              type="button"
+              onClick={() => setShowProfileMenu((p) => !p)}
+              className="w-full flex items-center gap-gutter-md text-left hover:bg-app-surface-container rounded p-1.5 -m-1.5 transition-colors cursor-pointer"
+            >
+              {user.photoURL ? (
+                <img
+                  src={user.photoURL}
+                  alt={userDisplayName}
+                  referrerPolicy="no-referrer"
+                  className="w-8 h-8 rounded-full object-cover shrink-0"
+                />
+              ) : (
+                <div className="w-8 h-8 rounded-full bg-app-secondary-container text-app-on-secondary-container flex items-center justify-center font-title text-label-lg shrink-0">
+                  {userInitial}
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="font-title text-label-lg text-app-on-surface truncate">
+                  {userDisplayName}
+                </p>
+                <p className="font-label text-label-md text-app-on-surface-variant truncate">
+                  {syncReady ? 'Sincronizzato' : 'Sincronizzazione...'}
+                </p>
+              </div>
+              <Icon
+                name="unfold_more"
+                size={16}
+                className="text-app-on-surface-variant"
+              />
+            </button>
+
+            {showProfileMenu && (
+              <div className="absolute bottom-full left-0 right-0 mb-2 z-30 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
+                <button
+                  type="button"
+                  onClick={handleToggleTheme}
+                  className="px-3 py-2 text-left text-body-md text-app-on-surface hover:bg-app-surface-container flex items-center gap-2 cursor-pointer"
+                >
+                  <Icon name={darkMode ? 'light_mode' : 'dark_mode'} size={16} />
+                  <span>{darkMode ? 'Tema chiaro' : 'Tema scuro'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetDemo}
+                  className="px-3 py-2 text-left text-body-md text-app-on-surface-variant hover:bg-app-surface-container flex items-center gap-2 cursor-pointer"
+                >
+                  <Icon name="restart_alt" size={16} />
+                  <span>Ripristina dati demo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="px-3 py-2 text-left text-body-md text-app-error hover:bg-app-surface-container flex items-center gap-2 cursor-pointer border-t border-app-outline-variant/60"
+                >
+                  <Icon name="logout" size={16} />
+                  <span>Esci</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </aside>
+
+        {/* Center Task List Pane */}
+        <main className="bg-app-surface-container-lowest border-r border-app-outline-variant flex flex-col min-h-screen">
+          {/* Sticky Top Header */}
+          <header className="sticky top-0 z-10 bg-app-surface-container-lowest border-b border-app-outline-variant px-gutter-xl py-gutter-lg flex items-center justify-between gap-gutter-md">
+            <div className="flex items-baseline gap-gutter-md min-w-0">
+              <h1 className="font-headline text-headline-lg text-app-on-surface truncate">
+                {currentViewTitle}
+              </h1>
+              <span className="font-label text-label-lg text-app-on-surface-variant tabular-nums whitespace-nowrap shrink-0">
+                Mar 1 Dic
+              </span>
+            </div>
+            <div className="flex items-center gap-gutter-sm shrink-0 relative">
+              <button
+                type="button"
+                onClick={() => setDesktopModalOpen(true)}
+                className="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-xs rounded bg-app-primary text-app-on-primary font-label text-label-lg whitespace-nowrap hover:opacity-90 transition-colors cursor-pointer"
+              >
+                <Icon name="add" size={18} />
+                <span>Nuova attività</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Ordina e filtra"
+                onClick={() => setShowSortPopover((p) => !p)}
+                className={`inline-flex items-center justify-center w-9 h-9 rounded transition-colors cursor-pointer ${
+                  filterMode !== 'all' || sortMode !== 'manual'
+                    ? 'bg-app-primary-container text-app-on-primary-container'
+                    : 'text-app-on-surface-variant hover:bg-app-surface-container'
+                }`}
+              >
+                <Icon name="tune" size={20} />
+              </button>
+
+              {showSortPopover && (
+                <div className="absolute right-0 top-full mt-2 z-20 w-56 p-gutter-md rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col gap-gutter-md">
+                  <div className="flex flex-col gap-1">
+                    <span className="font-label text-label-md text-app-on-surface-variant">
+                      Ordina per
+                    </span>
+                    {(
+                      [
+                        { id: 'manual', label: 'Predefinito' },
+                        { id: 'time', label: 'Orario' },
+                        { id: 'priority', label: 'Priorità' },
+                        { id: 'title', label: 'Titolo A-Z' },
+                      ] as const
+                    ).map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => handleSetSortMode(s.id)}
+                        className={`px-2 py-1.5 rounded text-left text-body-md flex items-center justify-between cursor-pointer ${
+                          sortMode === s.id
+                            ? 'bg-app-primary-container text-app-on-primary-container'
+                            : 'text-app-on-surface hover:bg-app-surface-container'
+                        }`}
+                      >
+                        <span>{s.label}</span>
+                        {sortMode === s.id && <Icon name="check" size={15} />}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="pt-2 border-t border-app-outline-variant flex flex-col gap-1">
+                    <span className="font-label text-label-md text-app-on-surface-variant">
+                      Filtra
+                    </span>
+                    {(
+                      [
+                        { id: 'all', label: 'Tutte le attività' },
+                        { id: 'with-attachments', label: 'Con allegati' },
+                        { id: 'recurring', label: 'Solo ricorrenti' },
+                        { id: 'high-priority', label: 'Priorità alta' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setFilterMode(f.id)}
+                        className={`px-2 py-1.5 rounded text-left text-body-md flex items-center justify-between cursor-pointer ${
+                          filterMode === f.id
+                            ? 'bg-app-primary-container text-app-on-primary-container'
+                            : 'text-app-on-surface hover:bg-app-surface-container'
+                        }`}
+                      >
+                        <span>{f.label}</span>
+                        {filterMode === f.id && <Icon name="check" size={15} />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </header>
+
+          {/* Inline Quick Add Bar */}
+          <div className="px-gutter-xl pt-gutter-lg pb-gutter-sm relative">
+            <form
+              onSubmit={handleInlineAddSubmit}
+              className="flex flex-col gap-2 px-gutter-md py-gutter-sm rounded border border-app-outline-variant bg-app-surface-container-low focus-within:border-app-primary focus-within:bg-app-surface-container-lowest transition-colors"
+            >
+              <div className="flex items-center gap-gutter-md">
+                <Icon name="add_circle" size={20} className="text-app-primary" />
+                <input
+                  type="text"
+                  value={inlineTitle}
+                  onChange={(e) => setInlineTitle(e.target.value)}
+                  placeholder={`Aggiungi attività in "${currentViewTitle}" (es. Pagare bolletta ogni mese)...`}
+                  className="w-full bg-transparent border-none p-0 font-body text-body-md text-app-on-surface placeholder:text-app-outline focus:ring-0 focus:outline-none"
+                />
+                <div className="flex items-center gap-gutter-xs shrink-0">
+                  <button
+                    type="button"
+                    aria-label="Imposta ricorrenza"
+                    onClick={() => setShowInlineRecurrenceMenu((p) => !p)}
+                    className={`p-1.5 rounded cursor-pointer transition-colors ${
+                      inlineRecurrence.type !== 'none'
+                        ? 'bg-app-primary-container text-app-on-primary-container'
+                        : 'text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-primary'
+                    }`}
+                  >
+                    <Icon name="repeat" size={18} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Allega file"
+                    onClick={() => inlineFileInputRef.current?.click()}
+                    className={`p-1.5 rounded cursor-pointer transition-colors ${
+                      inlineAttachments.length > 0
+                        ? 'bg-app-primary-container text-app-on-primary-container'
+                        : 'text-app-on-surface-variant hover:bg-app-surface-container hover:text-app-primary'
+                    }`}
+                  >
+                    <Icon name="attach_file" size={18} />
+                  </button>
+                  <input
+                    ref={inlineFileInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      handleInlineFiles(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+              </div>
+
+              {(inlineRecurrence.type !== 'none' || inlineAttachments.length > 0) && (
+                <div className="flex flex-wrap items-center gap-1.5 pl-8">
+                  {inlineRecurrence.type !== 'none' && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-app-primary-container text-app-on-primary-container font-label text-label-md">
+                      <Icon name="repeat" size={13} />
+                      {inlineRecurrence.label}
+                      <button
+                        type="button"
+                        onClick={() => setInlineRecurrence(buildRecurrenceLabel('none'))}
+                        className="ml-0.5 cursor-pointer"
+                      >
+                        <Icon name="close" size={13} />
+                      </button>
+                    </span>
+                  )}
+                  {inlineAttachments.map((att) => (
+                    <span
+                      key={att.id}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-app-secondary-container text-app-on-secondary-container font-label text-label-md"
+                    >
+                      <Icon name="description" size={13} />
+                      {att.name}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setInlineAttachments((prev) =>
+                            prev.filter((a) => a.id !== att.id)
+                          )
+                        }
+                        className="ml-0.5 cursor-pointer"
+                      >
+                        <Icon name="close" size={13} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </form>
+
+            {showInlineRecurrenceMenu && (
+              <div className="mt-2 p-2 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-md flex flex-wrap gap-1.5">
+                {(
+                  [
+                    buildRecurrenceLabel('none'),
+                    buildRecurrenceLabel('daily'),
+                    buildRecurrenceLabel('weekly', [0]),
+                    buildRecurrenceLabel('monthly', [], 1),
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => {
+                      setInlineRecurrence(preset);
+                      setShowInlineRecurrenceMenu(false);
+                    }}
+                    className={`px-3 py-1 rounded-full font-label text-label-md cursor-pointer ${
+                      inlineRecurrence.type === preset.type
+                        ? 'bg-app-primary text-app-on-primary'
+                        : 'bg-app-surface-container text-app-on-surface hover:bg-app-primary-container'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Task Sections */}
+          <div className="px-gutter-xl py-gutter-md flex flex-col gap-gutter-xl flex-1">
+            {!syncReady ? (
+              <div className="flex flex-col gap-gutter-sm">
+                <div className="h-14 rounded-md bg-app-surface-container-low animate-pulse" />
+                <div className="h-14 rounded-md bg-app-surface-container-low animate-pulse" />
+                <div className="h-14 rounded-md bg-app-surface-container-low animate-pulse" />
+              </div>
+            ) : searchQuery.trim() ? (
+              <DesktopSearchResults
+                tasks={applyFilterAndSort(tasks)}
+                listLookup={listLookup}
+                selectedTaskId={selectedTaskId}
+                onSelect={setSelectedTaskId}
+                onToggleComplete={handleToggleComplete}
+              />
+            ) : destination.kind === 'smart' && destination.id === 'oggi' ? (
+              <>
+                {/* Section: Scadute */}
+                {overdueTasks.length > 0 && (
+                  <section className="flex flex-col gap-gutter-sm">
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-title text-label-md text-app-error uppercase tracking-wide tabular-nums">
+                        Scadute ({overdueTasks.length})
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={handleRescheduleOverdueToToday}
+                        className="font-label text-label-md text-app-primary hover:underline cursor-pointer"
+                      >
+                        Riprogramma a oggi
+                      </button>
+                    </div>
+                    <div className="flex flex-col divide-y divide-app-outline-variant/50">
+                      {overdueTasks.map((t) => (
+                        <DesktopTaskRow
+                          key={t.id}
+                          task={t}
+                          list={listLookup(t.listId)}
+                          selected={selectedTaskId === t.id}
+                          variant="overdue"
+                          onSelect={() => setSelectedTaskId(t.id)}
+                          onToggleComplete={() => handleToggleComplete(t.id)}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                {/* Section: Oggi */}
+                <section className="flex flex-col gap-gutter-sm">
+                  <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+                    Oggi ({todayActiveTasks.length})
+                  </h2>
+                  {todayActiveTasks.length === 0 ? (
+                    <EmptySectionState
+                      title="Nessuna attività attiva per oggi"
+                      actionLabel="Aggiungi attività"
+                      onAction={() => setDesktopModalOpen(true)}
+                    />
+                  ) : (
+                    <div className="flex flex-col gap-gutter-xs">
+                      {todayActiveTasks.map((t) => (
+                        <DesktopTaskRow
+                          key={t.id}
+                          task={t}
+                          list={listLookup(t.listId)}
+                          selected={selectedTaskId === t.id}
+                          onSelect={() => setSelectedTaskId(t.id)}
+                          onToggleComplete={() => handleToggleComplete(t.id)}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Section: Completate */}
+                {todayCompletedTasks.length > 0 && (
+                  <section className="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-app-outline-variant/60">
+                    <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+                      Completate ({todayCompletedTasks.length})
+                    </h2>
+                    <div className="flex flex-col gap-gutter-xs">
+                      {todayCompletedTasks.map((t) => (
+                        <DesktopTaskRow
+                          key={t.id}
+                          task={t}
+                          list={listLookup(t.listId)}
+                          selected={selectedTaskId === t.id}
+                          onSelect={() => setSelectedTaskId(t.id)}
+                          onToggleComplete={() => handleToggleComplete(t.id)}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </>
+            ) : destination.kind === 'smart' && destination.id === 'prossimi-7' ? (
+              <div className="flex flex-col gap-gutter-xl">
+                {overdueTasks.length > 0 && (
+                  <section className="flex flex-col gap-gutter-sm">
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-title text-label-md text-app-error uppercase tracking-wide tabular-nums">
+                        Scadute ({overdueTasks.length})
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={handleRescheduleOverdueToToday}
+                        className="font-label text-label-md text-app-primary hover:underline cursor-pointer"
+                      >
+                        Riprogramma a oggi
+                      </button>
+                    </div>
+                    <div className="flex flex-col gap-gutter-xs">
+                      {overdueTasks.map((t) => (
+                        <DesktopTaskRow
+                          key={t.id}
+                          task={t}
+                          list={listLookup(t.listId)}
+                          selected={selectedTaskId === t.id}
+                          variant="overdue"
+                          onSelect={() => setSelectedTaskId(t.id)}
+                          onToggleComplete={() => handleToggleComplete(t.id)}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                )}
+                {next7Days.map((dayIso) => {
+                  const dayTasks = applyFilterAndSort(
+                    tasks.filter((t) => !t.completed && t.dueDate === dayIso)
+                  );
+                  if (dayTasks.length === 0) return null;
+                  return (
+                    <section key={dayIso} className="flex flex-col gap-gutter-sm">
+                      <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+                        {dayIso === TODAY_ISO
+                          ? `Oggi · ${formatDayHeader(dayIso)}`
+                          : dayIso === addDaysIso(TODAY_ISO, 1)
+                          ? `Domani · ${formatDayHeader(dayIso)}`
+                          : formatDayHeader(dayIso)}{' '}
+                        ({dayTasks.length})
+                      </h2>
+                      <div className="flex flex-col gap-gutter-xs">
+                        {dayTasks.map((t) => (
+                          <DesktopTaskRow
+                            key={t.id}
+                            task={t}
+                            list={listLookup(t.listId)}
+                            selected={selectedTaskId === t.id}
+                            onSelect={() => setSelectedTaskId(t.id)}
+                            onToggleComplete={() => handleToggleComplete(t.id)}
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  );
+                })}
+              </div>
+            ) : destination.kind === 'smart' && destination.id === 'inbox' ? (
+              <DesktopFilteredTaskView
+                activeTasks={applyFilterAndSort(
+                  tasks.filter((t) => !t.completed && t.listId === null)
+                )}
+                completedTasks={applyFilterAndSort(
+                  tasks.filter((t) => t.completed && t.listId === null)
+                )}
+                listLookup={listLookup}
+                selectedTaskId={selectedTaskId}
+                onSelect={setSelectedTaskId}
+                onToggleComplete={handleToggleComplete}
+                onAddClick={() => setDesktopModalOpen(true)}
+                emptyTitle="Posta in arrivo vuota"
+              />
+            ) : destination.kind === 'smart' && destination.id === 'ricorrenti' ? (
+              <DesktopFilteredTaskView
+                activeTasks={applyFilterAndSort(
+                  tasks.filter((t) => !t.completed && t.recurrence.type !== 'none')
+                )}
+                completedTasks={applyFilterAndSort(
+                  tasks.filter((t) => t.completed && t.recurrence.type !== 'none')
+                )}
+                listLookup={listLookup}
+                selectedTaskId={selectedTaskId}
+                onSelect={setSelectedTaskId}
+                onToggleComplete={handleToggleComplete}
+                onAddClick={() => setDesktopModalOpen(true)}
+                emptyTitle="Nessuna attività ricorrente"
+              />
+            ) : (
+              <DesktopFilteredTaskView
+                activeTasks={applyFilterAndSort(
+                  tasks.filter(
+                    (t) =>
+                      !t.completed &&
+                      destination.kind === 'list' &&
+                      t.listId === destination.id
+                  )
+                )}
+                completedTasks={applyFilterAndSort(
+                  tasks.filter(
+                    (t) =>
+                      t.completed &&
+                      destination.kind === 'list' &&
+                      t.listId === destination.id
+                  )
+                )}
+                listLookup={listLookup}
+                selectedTaskId={selectedTaskId}
+                onSelect={setSelectedTaskId}
+                onToggleComplete={handleToggleComplete}
+                onAddClick={() => setDesktopModalOpen(true)}
+                emptyTitle="Nessuna attività in questa lista"
+              />
+            )}
+          </div>
+        </main>
+
+        {/* Right Inspector */}
+        <DesktopInspector
+          task={selectedTask}
+          lists={lists}
+          onUpdateTask={handleUpdateTask}
+          onToggleComplete={handleToggleComplete}
+          onDeleteTask={handleDeleteTask}
+          onDuplicateTask={handleDuplicateTask}
+          onPreviewAttachment={setPreviewAttachment}
+          onAddAttachment={handleAddAttachment}
+          onRemoveAttachment={handleRemoveAttachment}
+        />
+      </div>
+
+      {/* =====================================================================
+          MOBILE SHELL (< lg)
+         ===================================================================== */}
+      <div className="min-h-screen flex flex-col bg-app-surface max-w-md mx-auto lg:hidden">
+        {/* Sticky Mobile Header */}
+        <header className="sticky top-0 z-20 bg-app-surface-container-lowest border-b border-app-outline-variant px-page-margin py-gutter-md flex items-center justify-between gap-gutter-sm">
+          <div className="flex items-center gap-gutter-md min-w-0">
+            {mobileTab === 'liste' && mobileSelectedListId && (
+              <button
+                type="button"
+                aria-label="Torna alle liste"
+                onClick={() => setMobileSelectedListId(null)}
+                className="inline-flex items-center justify-center w-9 h-9 -ml-2 rounded text-app-on-surface"
+              >
+                <Icon name="arrow_back" size={20} />
+              </button>
+            )}
+            <h1 className="font-headline text-display-lg-mobile text-app-on-surface truncate">
+              {mobileHeaderTitle}
+            </h1>
+            <span className="font-label text-label-md text-app-on-surface-variant tabular-nums whitespace-nowrap">
+              Mar 1 Dic
+            </span>
+          </div>
+
+          <div className="flex items-center gap-gutter-xs relative">
+            <button
+              type="button"
+              aria-label="Cerca"
+              onClick={() => setMobileSearchOpen((p) => !p)}
+              className={`inline-flex items-center justify-center w-10 h-10 rounded ${
+                mobileSearchOpen
+                  ? 'bg-app-primary-container text-app-on-primary-container'
+                  : 'text-app-on-surface-variant hover:bg-app-surface-container'
+              }`}
+            >
+              <Icon name="search" size={20} />
+            </button>
+            <button
+              type="button"
+              aria-label="Altre opzioni"
+              onClick={() => setShowMobileMoreMenu((p) => !p)}
+              className="inline-flex items-center justify-center w-10 h-10 rounded text-app-on-surface-variant hover:bg-app-surface-container"
+            >
+              <Icon name="more_horiz" size={20} />
+            </button>
+
+            {showMobileMoreMenu && (
+              <div className="absolute right-0 top-full mt-1 z-30 w-48 py-1 rounded-md bg-app-surface-container-lowest border border-app-outline-variant shadow-lg flex flex-col">
+                <button
+                  type="button"
+                  onClick={handleToggleTheme}
+                  className="px-3 py-2.5 text-left text-body-md text-app-on-surface hover:bg-app-surface-container flex items-center gap-2"
+                >
+                  <Icon name={darkMode ? 'light_mode' : 'dark_mode'} size={16} />
+                  <span>{darkMode ? 'Tema chiaro' : 'Tema scuro'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetDemo}
+                  className="px-3 py-2.5 text-left text-body-md text-app-on-surface-variant hover:bg-app-surface-container flex items-center gap-2"
+                >
+                  <Icon name="restart_alt" size={16} />
+                  <span>Ripristina demo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="px-3 py-2.5 text-left text-body-md text-app-error hover:bg-app-surface-container flex items-center gap-2 border-t border-app-outline-variant/60"
+                >
+                  <Icon name="logout" size={16} />
+                  <span>Esci</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </header>
+
+        {mobileSearchOpen && (
+          <div className="px-page-margin py-gutter-sm bg-app-surface-container-lowest border-b border-app-outline-variant">
+            <div className="relative flex items-center">
+              <Icon
+                name="search"
+                size={16}
+                className="text-app-outline absolute left-3 pointer-events-none"
+              />
+              <input
+                type="search"
+                autoFocus
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cerca attività o allegati..."
+                className="w-full pl-9 pr-3 py-2 rounded border border-app-outline-variant bg-app-surface-container-low text-body-md text-app-on-surface focus:border-app-primary focus:outline-none"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Main Scrollable Mobile Content */}
+        <main className="flex-1 px-page-margin py-gutter-lg flex flex-col gap-gutter-xl pb-24">
+          {!syncReady ? (
+            <div className="flex flex-col gap-gutter-sm">
+              <div className="h-14 rounded-md bg-app-surface-container-low animate-pulse" />
+              <div className="h-14 rounded-md bg-app-surface-container-low animate-pulse" />
+              <div className="h-14 rounded-md bg-app-surface-container-low animate-pulse" />
+            </div>
+          ) : searchQuery.trim() ? (
+            <section className="flex flex-col gap-gutter-sm">
+              <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide">
+                Risultati ({applyFilterAndSort(tasks).length})
+              </h2>
+              {applyFilterAndSort(tasks).length === 0 ? (
+                <EmptySectionState
+                  title="Nessun risultato trovato"
+                  actionLabel="Pulisci ricerca"
+                  onAction={() => setSearchQuery('')}
+                />
+              ) : (
+                <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
+                  {applyFilterAndSort(tasks).map((t) => (
+                    <MobileTaskRow
+                      key={t.id}
+                      task={t}
+                      list={listLookup(t.listId)}
+                      onOpen={() => setMobileDetailTaskId(t.id)}
+                      onToggleComplete={() => handleToggleComplete(t.id)}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          ) : mobileTab === 'oggi' ? (
+            <>
+              {/* Quick Summary Bar */}
+              <div className="flex items-center justify-between px-gutter-md py-gutter-sm rounded-md bg-app-surface-container-low border border-app-outline-variant">
+                <span className="font-label text-label-md text-app-on-surface-variant tabular-nums">
+                  {todayCompletedCount} completate oggi • {todayRemainingCount}{' '}
+                  rimanenti
+                </span>
+                <span className="font-mono text-mono-sm text-app-primary tabular-nums">
+                  {todayProgressPct}%
+                </span>
+              </div>
+
+              {/* Group: Scadute */}
+              {overdueTasks.length > 0 && (
+                <section className="flex flex-col gap-gutter-sm">
+                  <div className="flex items-center justify-between">
+                    <h2 className="font-title text-label-md text-app-error uppercase tracking-wide">
+                      Scadute
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={handleRescheduleOverdueToToday}
+                      className="font-label text-label-md text-app-primary"
+                    >
+                      Riprogramma
+                    </button>
+                  </div>
+                  <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
+                    {overdueTasks.map((t) => (
+                      <MobileTaskRow
+                        key={t.id}
+                        task={t}
+                        list={listLookup(t.listId)}
+                        onOpen={() => setMobileDetailTaskId(t.id)}
+                        onToggleComplete={() => handleToggleComplete(t.id)}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* Group: Oggi */}
+              <section className="flex flex-col gap-gutter-sm">
+                <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide">
+                  Oggi
+                </h2>
+                {todayActiveTasks.length === 0 ? (
+                  <EmptySectionState
+                    title="Tutto completato per oggi"
+                    actionLabel="Nuova attività"
+                    onAction={() => setMobileSheetOpen(true)}
+                  />
+                ) : (
+                  <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
+                    {todayActiveTasks.map((t, index) => (
+                      <MobileTaskRow
+                        key={t.id}
+                        task={t}
+                        list={listLookup(t.listId)}
+                        isFirstHighlight={index === 0}
+                        onOpen={() => setMobileDetailTaskId(t.id)}
+                        onToggleComplete={() => handleToggleComplete(t.id)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Group: Completate */}
+              {todayCompletedTasks.length > 0 && (
+                <section className="flex flex-col gap-gutter-sm">
+                  <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+                    Completate ({todayCompletedTasks.length})
+                  </h2>
+                  <div className="rounded-md bg-app-surface-container-low border border-app-outline-variant/60 divide-y divide-app-outline-variant/40">
+                    {todayCompletedTasks.map((t) => (
+                      <div
+                        key={t.id}
+                        onClick={() => setMobileDetailTaskId(t.id)}
+                        className="p-gutter-md flex items-center gap-gutter-md cursor-pointer"
+                      >
+                        <button
+                          type="button"
+                          aria-label={`Riapri ${t.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleComplete(t.id);
+                          }}
+                          className="text-app-success shrink-0"
+                        >
+                          <Icon name="check_circle" size={20} filled />
+                        </button>
+                        <span className="font-body text-body-md text-app-on-surface-variant line-through truncate">
+                          {t.title}
+                        </span>
+                        {t.recurrence.type !== 'none' && (
+                          <span className="ml-auto font-label text-label-md text-app-on-surface-variant shrink-0">
+                            {t.recurrence.label}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </>
+          ) : mobileTab === 'calendario' ? (
+            <div className="flex flex-col gap-gutter-lg">
+              {/* 7-day strip */}
+              <div className="grid grid-cols-7 gap-1.5">
+                {next7Days.map((iso) => {
+                  const active = mobileCalendarDay === iso;
+                  const labelParts = formatDayHeader(iso).split(' ');
+                  return (
+                    <button
+                      key={iso}
+                      type="button"
+                      onClick={() => setMobileCalendarDay(iso)}
+                      className={`py-2 rounded-md flex flex-col items-center gap-0.5 transition-colors ${
+                        active
+                          ? 'bg-app-primary text-app-on-primary'
+                          : 'bg-app-surface-container-lowest border border-app-outline-variant text-app-on-surface'
+                      }`}
+                    >
+                      <span className="font-label text-[11px] opacity-80">
+                        {labelParts[0]}
+                      </span>
+                      <span className="font-title text-title-md tabular-nums">
+                        {labelParts[1]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <section className="flex flex-col gap-gutter-sm">
+                <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide">
+                  {formatDayHeader(mobileCalendarDay)}
+                </h2>
+                {(() => {
+                  const dayList = tasks.filter(
+                    (t) => !t.completed && t.dueDate === mobileCalendarDay
+                  );
+                  if (dayList.length === 0) {
+                    return (
+                      <EmptySectionState
+                        title="Nessuna attività pianificata"
+                        actionLabel="Aggiungi per questo giorno"
+                        onAction={() => setMobileSheetOpen(true)}
+                      />
+                    );
+                  }
+                  return (
+                    <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
+                      {dayList.map((t) => (
+                        <MobileTaskRow
+                          key={t.id}
+                          task={t}
+                          list={listLookup(t.listId)}
+                          onOpen={() => setMobileDetailTaskId(t.id)}
+                          onToggleComplete={() => handleToggleComplete(t.id)}
+                        />
+                      ))}
+                    </div>
+                  );
+                })()}
+              </section>
+            </div>
+          ) : mobileTab === 'liste' ? (
+            mobileSelectedListId ? (
+              <section className="flex flex-col gap-gutter-sm">
+                {(() => {
+                  const listTasks = tasks.filter(
+                    (t) =>
+                      !t.completed &&
+                      (mobileSelectedListId === 'inbox'
+                        ? t.listId === null
+                        : t.listId === mobileSelectedListId)
+                  );
+                  if (listTasks.length === 0) {
+                    return (
+                      <EmptySectionState
+                        title="Nessuna attività in questa lista"
+                        actionLabel="Aggiungi attività"
+                        onAction={() => setMobileSheetOpen(true)}
+                      />
+                    );
+                  }
+                  return (
+                    <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
+                      {listTasks.map((t) => (
+                        <MobileTaskRow
+                          key={t.id}
+                          task={t}
+                          list={listLookup(t.listId)}
+                          onOpen={() => setMobileDetailTaskId(t.id)}
+                          onToggleComplete={() => handleToggleComplete(t.id)}
+                        />
+                      ))}
+                    </div>
+                  );
+                })()}
+              </section>
+            ) : (
+              <div className="flex flex-col gap-gutter-sm">
+                <button
+                  type="button"
+                  onClick={() => setMobileSelectedListId('inbox')}
+                  className="p-gutter-lg rounded-md bg-app-surface-container-lowest border border-app-outline-variant flex items-center justify-between text-left"
+                >
+                  <span className="flex items-center gap-gutter-md">
+                    <Icon name="inbox" size={20} className="text-app-primary" />
+                    <span className="font-title text-title-md text-app-on-surface">
+                      Posta in arrivo
+                    </span>
+                  </span>
+                  <span className="font-mono text-mono-sm text-app-on-surface-variant tabular-nums">
+                    {counts.inbox}
+                  </span>
+                </button>
+                {lists.map((lst) => (
+                  <button
+                    key={lst.id}
+                    type="button"
+                    onClick={() => setMobileSelectedListId(lst.id)}
+                    className="p-gutter-lg rounded-md bg-app-surface-container-lowest border border-app-outline-variant flex items-center justify-between text-left"
+                  >
+                    <span className="flex items-center gap-gutter-md">
+                      <span
+                        className={`w-3 h-3 rounded-full ${
+                          getListColorClasses(lst.color).dot
+                        }`}
+                      />
+                      <span className="font-title text-title-md text-app-on-surface">
+                        {lst.name}
+                      </span>
+                    </span>
+                    <span className="font-mono text-mono-sm text-app-on-surface-variant tabular-nums">
+                      {counts.byList[lst.id] ?? 0}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )
+          ) : (
+            <section className="flex flex-col gap-gutter-sm">
+              <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+                Attività ricorrenti ({counts.ricorrenti})
+              </h2>
+              <div className="rounded-md bg-app-surface-container-lowest border border-app-outline-variant divide-y divide-app-outline-variant/60">
+                {tasks
+                  .filter((t) => !t.completed && t.recurrence.type !== 'none')
+                  .map((t) => (
+                    <MobileTaskRow
+                      key={t.id}
+                      task={t}
+                      list={listLookup(t.listId)}
+                      onOpen={() => setMobileDetailTaskId(t.id)}
+                      onToggleComplete={() => handleToggleComplete(t.id)}
+                    />
+                  ))}
+              </div>
+            </section>
+          )}
+        </main>
+
+        {/* Floating Quick-Add Button */}
+        <div className="fixed bottom-20 right-4 z-20 lg:hidden">
+          <button
+            type="button"
+            aria-label="Nuova attività"
+            onClick={() => setMobileSheetOpen(true)}
+            className="w-14 h-14 rounded-full bg-app-primary text-app-on-primary shadow-[0_8px_20px_rgba(79,93,140,0.35)] flex items-center justify-center hover:opacity-95 transition-colors cursor-pointer"
+          >
+            <Icon name="add" size={26} />
+          </button>
+        </div>
+
+        {/* Sticky Bottom Navigation Bar */}
+        <nav
+          aria-label="Navigazione app"
+          className="sticky bottom-0 z-10 bg-app-surface-container-lowest border-t border-app-outline-variant px-gutter-lg py-gutter-sm grid grid-cols-4 items-center"
+        >
+          {(
+            [
+              { id: 'oggi', label: 'Oggi', icon: 'today' },
+              { id: 'calendario', label: 'Calendario', icon: 'calendar_month' },
+              { id: 'liste', label: 'Liste', icon: 'folder' },
+              { id: 'ricorrenti', label: 'Ricorrenti', icon: 'repeat' },
+            ] as const
+          ).map((tab) => {
+            const active = mobileTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setMobileTab(tab.id);
+                  if (tab.id !== 'liste') setMobileSelectedListId(null);
+                }}
+                className={`flex flex-col items-center gap-0.5 py-0.5 ${
+                  active ? 'text-app-primary' : 'text-app-on-surface-variant'
+                }`}
+              >
+                <Icon name={tab.icon} size={22} filled={active} />
+                <span className="font-label text-label-md">{tab.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      {/* =====================================================================
+          SHARED MODALS & TOAST
+         ===================================================================== */}
+      <QuickAddDesktopModal
+        open={desktopModalOpen}
+        lists={lists}
+        defaultListId={destination.kind === 'list' ? destination.id : 'personale'}
+        defaultDueDate={
+          destination.kind === 'smart' && destination.id === 'inbox' ? null : TODAY_ISO
+        }
+        onClose={() => setDesktopModalOpen(false)}
+        onCreateTask={handleCreateTask}
+      />
+
+      <QuickAddMobileSheet
+        open={mobileSheetOpen}
+        lists={lists}
+        defaultListId={
+          mobileTab === 'liste' && mobileSelectedListId && mobileSelectedListId !== 'inbox'
+            ? mobileSelectedListId
+            : 'lavoro'
+        }
+        defaultDueDate={
+          mobileTab === 'calendario' ? mobileCalendarDay : TODAY_ISO
+        }
+        onClose={() => setMobileSheetOpen(false)}
+        onCreateTask={handleCreateTask}
+      />
+
+      <AttachmentPreviewModal
+        attachment={previewAttachment}
+        onClose={() => setPreviewAttachment(null)}
+      />
+
+      {toastMessage && (
+        <div
+          role="status"
+          className="fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-md bg-app-inverse-surface text-app-inverse-on-surface font-label text-label-lg shadow-lg whitespace-nowrap"
+        >
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface EmptySectionStateProps {
+  title: string;
+  actionLabel: string;
+  onAction: () => void;
+}
+
+const EmptySectionState: React.FC<EmptySectionStateProps> = ({
+  title,
+  actionLabel,
+  onAction,
+}) => (
+  <div className="p-gutter-xl rounded-md bg-app-surface-container-low border border-app-outline-variant flex flex-col items-center justify-center text-center gap-gutter-sm">
+    <p className="font-body text-body-md text-app-on-surface-variant">{title}</p>
+    <button
+      type="button"
+      onClick={onAction}
+      className="px-gutter-md py-gutter-xs rounded bg-app-primary text-app-on-primary font-label text-label-md hover:opacity-90 cursor-pointer"
+    >
+      {actionLabel}
+    </button>
+  </div>
+);
+
+interface DesktopFilteredTaskViewProps {
+  activeTasks: Task[];
+  completedTasks: Task[];
+  listLookup: (id: string | null) => TaskList | null;
+  selectedTaskId: string | null;
+  onSelect: (id: string) => void;
+  onToggleComplete: (id: string) => void;
+  onAddClick: () => void;
+  emptyTitle: string;
+}
+
+const DesktopFilteredTaskView: React.FC<DesktopFilteredTaskViewProps> = ({
+  activeTasks,
+  completedTasks,
+  listLookup,
+  selectedTaskId,
+  onSelect,
+  onToggleComplete,
+  onAddClick,
+  emptyTitle,
+}) => (
+  <>
+    <section className="flex flex-col gap-gutter-sm">
+      <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+        Da fare ({activeTasks.length})
+      </h2>
+      {activeTasks.length === 0 ? (
+        <EmptySectionState
+          title={emptyTitle}
+          actionLabel="Nuova attività"
+          onAction={onAddClick}
+        />
+      ) : (
+        <div className="flex flex-col gap-gutter-xs">
+          {activeTasks.map((t) => (
+            <DesktopTaskRow
+              key={t.id}
+              task={t}
+              list={listLookup(t.listId)}
+              selected={selectedTaskId === t.id}
+              onSelect={() => onSelect(t.id)}
+              onToggleComplete={() => onToggleComplete(t.id)}
+            />
+          ))}
+        </div>
+      )}
+    </section>
+
+    {completedTasks.length > 0 && (
+      <section className="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-app-outline-variant/60">
+        <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+          Completate ({completedTasks.length})
+        </h2>
+        <div className="flex flex-col gap-gutter-xs">
+          {completedTasks.map((t) => (
+            <DesktopTaskRow
+              key={t.id}
+              task={t}
+              list={listLookup(t.listId)}
+              selected={selectedTaskId === t.id}
+              onSelect={() => onSelect(t.id)}
+              onToggleComplete={() => onToggleComplete(t.id)}
+            />
+          ))}
+        </div>
+      </section>
+    )}
+  </>
+);
+
+interface DesktopSearchResultsProps {
+  tasks: Task[];
+  listLookup: (id: string | null) => TaskList | null;
+  selectedTaskId: string | null;
+  onSelect: (id: string) => void;
+  onToggleComplete: (id: string) => void;
+}
+
+const DesktopSearchResults: React.FC<DesktopSearchResultsProps> = ({
+  tasks,
+  listLookup,
+  selectedTaskId,
+  onSelect,
+  onToggleComplete,
+}) => (
+  <section className="flex flex-col gap-gutter-sm">
+    <h2 className="font-title text-label-md text-app-on-surface-variant uppercase tracking-wide tabular-nums">
+      Risultati ({tasks.length})
+    </h2>
+    {tasks.length === 0 ? (
+      <div className="p-gutter-xl rounded-md bg-app-surface-container-low border border-app-outline-variant text-center">
+        <p className="font-body text-body-md text-app-on-surface-variant">
+          Nessuna attività o allegato corrisponde alla ricerca.
+        </p>
+      </div>
+    ) : (
+      <div className="flex flex-col gap-gutter-xs">
+        {tasks.map((t) => (
+          <DesktopTaskRow
+            key={t.id}
+            task={t}
+            list={listLookup(t.listId)}
+            selected={selectedTaskId === t.id}
+            onSelect={() => onSelect(t.id)}
+            onToggleComplete={() => onToggleComplete(t.id)}
+          />
+        ))}
+      </div>
+    )}
+  </section>
+);

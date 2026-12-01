@@ -1,0 +1,265 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid && request.auth.token.email_verified == true;
+    }
+
+    function isOptionalString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isValidIsoDate(val) {
+      return val == null || (val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$'));
+    }
+
+    function isValidTimeStr(val) {
+      return val == null || (val is string && val.size() == 5 && val.matches('^\\d{2}:\\d{2}$'));
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && isOptionalString(data.photoURL, 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPreferences(data, uid) {
+      return data.keys().hasAll(['uid', 'theme', 'defaultReminder', 'defaultSort', 'seeded', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'theme', 'defaultReminder', 'defaultSort', 'seeded', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.theme is string && data.theme in ['light', 'dark']
+        && data.defaultReminder is string && data.defaultReminder.size() <= 80
+        && data.defaultSort is string && data.defaultSort in ['manual', 'time', 'priority', 'title']
+        && data.seeded is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTaskList(data, uid) {
+      return data.keys().hasAll(['uid', 'name', 'color', 'order', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'color', 'order', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.color is string && data.color in ['primary', 'success', 'warning', 'tertiary', 'error']
+        && data.order is int && data.order >= 0 && data.order <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRecurrence(rec) {
+      return rec is map
+        && rec.keys().hasAll(['type', 'weekdays', 'dayOfMonth', 'intervalDays', 'label', 'nextOccurrence', 'endCondition'])
+        && rec.keys().hasOnly(['type', 'weekdays', 'dayOfMonth', 'intervalDays', 'label', 'nextOccurrence', 'endCondition'])
+        && rec.type is string && rec.type in ['none', 'daily', 'weekly', 'monthly', 'custom']
+        && rec.weekdays is list && rec.weekdays.size() <= 7
+        && (rec.weekdays.size() == 0 || (rec.weekdays[0] is int && rec.weekdays[0] >= 0 && rec.weekdays[0] <= 6))
+        && (rec.dayOfMonth == null || (rec.dayOfMonth is int && rec.dayOfMonth >= 1 && rec.dayOfMonth <= 31))
+        && (rec.intervalDays == null || (rec.intervalDays is int && rec.intervalDays >= 1 && rec.intervalDays <= 365))
+        && rec.label is string && rec.label.size() >= 1 && rec.label.size() <= 80
+        && isOptionalString(rec.nextOccurrence, 60)
+        && isOptionalString(rec.endCondition, 60);
+    }
+
+    function isValidSubtaskItem(sub) {
+      return sub is map
+        && sub.keys().hasAll(['id', 'title', 'completed'])
+        && sub.keys().hasOnly(['id', 'title', 'completed'])
+        && sub.id is string && sub.id.size() >= 1 && sub.id.size() <= 128
+        && sub.title is string && sub.title.size() >= 1 && sub.title.size() <= 200
+        && sub.completed is bool;
+    }
+
+    function isValidTask(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'title', 'notes', 'completed', 'completedAt', 'dueDate', 'dueTime',
+          'reminder', 'listId', 'priority', 'recurrence', 'subtasks',
+          'attachmentCount', 'createdAtLabel', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'title', 'notes', 'completed', 'completedAt', 'dueDate', 'dueTime',
+          'reminder', 'listId', 'priority', 'recurrence', 'subtasks',
+          'attachmentCount', 'createdAtLabel', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.notes is string && data.notes.size() <= 4000
+        && data.completed is bool
+        && isValidIsoDate(data.completedAt)
+        && isValidIsoDate(data.dueDate)
+        && isValidTimeStr(data.dueTime)
+        && isOptionalString(data.reminder, 80)
+        && (data.listId == null || isValidId(data.listId))
+        && data.priority is string && data.priority in ['none', 'low', 'medium', 'high']
+        && isValidRecurrence(data.recurrence)
+        && data.subtasks is list && data.subtasks.size() <= 50
+        && (data.subtasks.size() == 0 || isValidSubtaskItem(data.subtasks[0]))
+        && data.attachmentCount is int && data.attachmentCount >= 0 && data.attachmentCount <= 100
+        && data.createdAtLabel is string && data.createdAtLabel.size() >= 1 && data.createdAtLabel.size() <= 32
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttachment(data, uid, taskId) {
+      return data.keys().hasAll([
+          'uid', 'taskId', 'name', 'sizeBytes', 'sizeLabel', 'kind',
+          'previewText', 'inlinePreviewDataUrl', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'taskId', 'name', 'sizeBytes', 'sizeLabel', 'kind',
+          'previewText', 'inlinePreviewDataUrl', 'createdAt'
+        ])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.taskId is string && data.taskId == taskId && isValidId(data.taskId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 180
+        && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 26214400
+        && data.sizeLabel is string && data.sizeLabel.size() >= 1 && data.sizeLabel.size() <= 32
+        && data.kind is string && data.kind in ['pdf', 'sheet', 'image', 'doc']
+        && isOptionalString(data.previewText, 2000)
+        && isOptionalString(data.inlinePreviewDataUrl, 250000)
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Match Blocks
+    // -------------------------------------------------------------------------
+    match /users/{uid} {
+      allow get: if isVerifiedOwner(uid) && isValidId(uid);
+      allow list: if false;
+      allow create: if isVerifiedOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+
+      match /preferences/{prefId} {
+        allow get: if isVerifiedOwner(uid) && prefId == 'settings';
+        allow list: if false;
+        allow create: if isVerifiedOwner(uid)
+          && prefId == 'settings'
+          && isValidUserPreferences(incoming(), uid)
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(uid));
+        allow update: if isVerifiedOwner(uid)
+          && prefId == 'settings'
+          && isValidUserPreferences(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'defaultReminder', 'defaultSort', 'seeded', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /lists/{listId} {
+        allow get: if isVerifiedOwner(uid) && isValidId(listId);
+        allow list: if isVerifiedOwner(uid) && existing().uid == request.auth.uid;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(listId)
+          && isValidTaskList(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(uid));
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(listId)
+          && isValidTaskList(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'color', 'order', 'updatedAt']);
+        allow delete: if isVerifiedOwner(uid) && isValidId(listId);
+      }
+
+      match /tasks/{taskId} {
+        allow get: if isVerifiedOwner(uid) && isValidId(taskId);
+        allow list: if isVerifiedOwner(uid) && existing().uid == request.auth.uid;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(taskId)
+          && isValidTask(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(uid))
+          && (incoming().listId == null || existsAfter(/databases/$(database)/documents/users/$(uid)/lists/$(incoming().listId)));
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(taskId)
+          && isValidTask(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().createdAtLabel == existing().createdAtLabel
+          && incoming().updatedAt == request.time
+          && (incoming().listId == null || existsAfter(/databases/$(database)/documents/users/$(uid)/lists/$(incoming().listId)))
+          && (
+            // Action 1: Toggle completion
+            incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'completedAt', 'updatedAt'])
+            // Action 2: Reschedule / Edit details / Subtasks / Recurrence
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'notes', 'dueDate', 'dueTime', 'reminder', 'listId',
+              'priority', 'recurrence', 'subtasks', 'updatedAt'
+            ])
+            // Action 3: Atomic attachment counter sync
+            || incoming().diff(existing()).affectedKeys().hasOnly(['attachmentCount', 'updatedAt'])
+          );
+        allow delete: if isVerifiedOwner(uid) && isValidId(taskId);
+
+        match /attachments/{attachmentId} {
+          allow get: if isVerifiedOwner(uid) && isValidId(taskId) && isValidId(attachmentId);
+          allow list: if isVerifiedOwner(uid) && existing().uid == request.auth.uid;
+          allow create: if isVerifiedOwner(uid)
+            && isValidId(taskId)
+            && isValidId(attachmentId)
+            && isValidAttachment(incoming(), uid, taskId)
+            && incoming().createdAt == request.time
+            && existsAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId))
+            && getAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId)).data.uid == uid
+            && getAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId)).data.attachmentCount >= 1;
+          allow update: if false;
+          allow delete: if isVerifiedOwner(uid)
+            && isValidId(taskId)
+            && isValidId(attachmentId)
+            && (
+              !existsAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId))
+              || getAfter(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId)).data.attachmentCount == get(/databases/$(database)/documents/users/$(uid)/tasks/$(taskId)).data.attachmentCount - 1
+            );
+        }
+      }
+    }
+  }
+}

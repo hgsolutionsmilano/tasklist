@@ -1,0 +1,293 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profilo privato dell'utente autenticato TempoList con dati PII isolati.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase dell'utente proprietario."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Nome visualizzato dell'utente."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Indirizzo email dell'account Google."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "URL immagine profilo opzionale (o null)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp creazione profilo impostato dal server."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp ultimo aggiornamento profilo impostato dal server."
+        }
+      },
+      "required": ["uid", "displayName", "email", "photoURL", "createdAt", "updatedAt"]
+    },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Preferenze personali dell'interfaccia TempoList (tema, ordinamento, promemoria predefinito e stato inizializzazione).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark"],
+          "maxLength": 10
+        },
+        "defaultReminder": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "defaultSort": {
+          "type": "string",
+          "enum": ["manual", "time", "priority", "title"],
+          "maxLength": 16
+        },
+        "seeded": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "theme", "defaultReminder", "defaultSort", "seeded", "updatedAt"]
+    },
+    "TaskList": {
+      "title": "TaskList",
+      "description": "Lista personalizzata dell'utente nella barra laterale (es. Lavoro, Personale, Casa & Spese).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "color": {
+          "type": "string",
+          "enum": ["primary", "success", "warning", "tertiary", "error"],
+          "maxLength": 16
+        },
+        "order": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "name", "color", "order", "createdAt", "updatedAt"]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Attività TempoList con stato, pianificazione, ricorrenza strutturata, sotto-attività limitate e contatore allegati.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "completedAt": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "dueTime": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$"
+        },
+        "reminder": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "listId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["none", "low", "medium", "high"],
+          "maxLength": 10
+        },
+        "recurrence": {
+          "type": "object",
+          "description": "Mappa nativa della regola di ricorrenza (type, weekdays, dayOfMonth, intervalDays, label, nextOccurrence, endCondition)."
+        },
+        "subtasks": {
+          "type": "array",
+          "description": "Array nativo limitato (max 50 elementi) di sotto-attività {id, title, completed}."
+        },
+        "attachmentCount": {
+          "type": "integer"
+        },
+        "createdAtLabel": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "title",
+        "notes",
+        "completed",
+        "completedAt",
+        "dueDate",
+        "dueTime",
+        "reminder",
+        "listId",
+        "priority",
+        "recurrence",
+        "subtasks",
+        "attachmentCount",
+        "createdAtLabel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TaskAttachment": {
+      "title": "TaskAttachment",
+      "description": "Allegato nella subcollection dedicata di un'attività, con metadati e anteprima leggera entro il limite sicuro Firestore.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "sizeBytes": {
+          "type": "integer"
+        },
+        "sizeLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["pdf", "sheet", "image", "doc"],
+          "maxLength": 10
+        },
+        "previewText": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "inlinePreviewDataUrl": {
+          "type": "string",
+          "maxLength": 250000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "taskId",
+        "name",
+        "sizeBytes",
+        "sizeLabel",
+        "kind",
+        "previewText",
+        "inlinePreviewDataUrl",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Documento profilo privato dell'utente autenticato (PII accessibile solo al proprietario)."
+    },
+    "/users/{uid}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "Preferenze UI e stato inizializzazione dell'utente (documento 'settings')."
+    },
+    "/users/{uid}/lists/{listId}": {
+      "schema": { "$ref": "#/entities/TaskList" },
+      "description": "Liste personalizzate create dall'utente."
+    },
+    "/users/{uid}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Attività personali dell'utente con ricorrenza e sotto-attività."
+    },
+    "/users/{uid}/tasks/{taskId}/attachments/{attachmentId}": {
+      "schema": { "$ref": "#/entities/TaskAttachment" },
+      "description": "Subcollection dedicata agli allegati di ciascuna attività."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "TempoList",
+  "description": "TempoList: gestore di attività quotidiane, ricorrenze intelligenti e allegati per desktop e mobile.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

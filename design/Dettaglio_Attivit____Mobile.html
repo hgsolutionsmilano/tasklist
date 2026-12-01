@@ -1,0 +1,313 @@
+<!DOCTYPE html><html lang="it"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dettaglio Attività — TempoList</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="0f33c0dc3006b191===../../tailwind.config.js">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'light-primary': '#4F5D8C',
+        'light-on-primary': '#FAF8FF',
+        'light-primary-container': '#B7C5FA',
+        'light-on-primary-container': '#303E6A',
+        'light-secondary': '#5A5E72',
+        'light-on-secondary': '#FAF8FF',
+        'light-secondary-container': '#DDE1F9',
+        'light-on-secondary-container': '#4C5164',
+        'light-tertiary': '#6D567E',
+        'light-on-tertiary': '#FFF6FE',
+        'light-tertiary-container': '#EDCFFF',
+        'light-on-tertiary-container': '#5A446B',
+        'light-error': '#A8364B',
+        'light-on-error': '#FFF7F7',
+        'light-error-container': '#F97386',
+        'light-on-error-container': '#6E0523',
+        'light-background': '#FAF8FE',
+        'light-on-background': '#30323B',
+        'light-surface': '#FAF8FE',
+        'light-surface-dim': '#D9D9E4',
+        'light-surface-bright': '#FAF8FE',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F4F3FA',
+        'light-surface-container': '#EEEDF6',
+        'light-surface-container-high': '#E8E7F1',
+        'light-surface-container-highest': '#E2E1ED',
+        'light-on-surface': '#30323B',
+        'light-surface-variant': '#E2E1ED',
+        'light-on-surface-variant': '#5D5E68',
+        'light-outline': '#797A84',
+        'light-outline-variant': '#B1B1BC',
+        'light-inverse-surface': '#0D0E12',
+        'light-inverse-on-surface': '#9D9CA2',
+        'light-inverse-primary': '#B7C5FA',
+        'light-warning': '#904D00',
+        'light-on-warning': '#FFFFFF',
+        'light-warning-container': '#FFDCC3',
+        'light-on-warning-container': '#2F1500',
+        'light-success': '#006D30',
+        'light-on-success': '#FFFFFF',
+        'light-success-container': '#95F8A7',
+        'light-on-success-container': '#00210A',
+        'dark-primary': '#BBC5EE',
+        'dark-on-primary': '#353F61',
+        'dark-primary-container': '#475174',
+        'dark-on-primary-container': '#DCE2FF',
+        'dark-secondary': '#C1C5DD',
+        'dark-on-secondary': '#3B3F52',
+        'dark-secondary-container': '#363B4D',
+        'dark-on-secondary-container': '#BABED5',
+        'dark-tertiary': '#F5E1FF',
+        'dark-on-tertiary': '#634C74',
+        'dark-tertiary-container': '#EDCFFF',
+        'dark-on-tertiary-container': '#5A446B',
+        'dark-error': '#F97386',
+        'dark-on-error': '#490013',
+        'dark-error-container': '#871C34',
+        'dark-on-error-container': '#FF97A3',
+        'dark-background': '#0D0E12',
+        'dark-on-background': '#E5E4F0',
+        'dark-surface': '#0D0E12',
+        'dark-surface-dim': '#0D0E12',
+        'dark-surface-bright': '#2A2C34',
+        'dark-surface-container-lowest': '#000000',
+        'dark-surface-container-low': '#121318',
+        'dark-surface-container': '#181920',
+        'dark-surface-container-high': '#1E1F26',
+        'dark-surface-container-highest': '#24252E',
+        'dark-on-surface': '#E5E4F0',
+        'dark-surface-variant': '#24252E',
+        'dark-on-surface-variant': '#AAAAB5',
+        'dark-outline': '#74757F',
+        'dark-outline-variant': '#464750',
+        'dark-inverse-surface': '#FAF8FE',
+        'dark-inverse-on-surface': '#54555A',
+        'dark-inverse-primary': '#545E82',
+        'dark-warning': '#FFB77D',
+        'dark-on-warning': '#4D2600',
+        'dark-warning-container': '#6E3900',
+        'dark-on-warning-container': '#FFDCC3',
+        'dark-success': '#79DB8D',
+        'dark-on-success': '#003916',
+        'dark-success-container': '#005323',
+        'dark-on-success-container': '#95F8A7',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '16px',
+        'gutter-xl': '24px',
+        'section': '32px',
+        'page-margin': '16px',
+      },
+      fontFamily: {
+        'display': ['"Wix Madefor Display"', 'sans-serif'],
+        'headline': ['"Wix Madefor Display"', 'sans-serif'],
+        'title': ['"Instrument Sans"', 'sans-serif'],
+        'body': ['"Instrument Sans"', 'sans-serif'],
+        'label': ['"Instrument Sans"', 'sans-serif'],
+        'mono': ['"Source Code Pro"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['40px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '30px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-md': ['20px', { lineHeight: '26px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-lg': ['17px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['15px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.25px', fontWeight: '500' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '220ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=Source+Code+Pro:wght@400;500;600&amp;family=Wix+Madefor+Display:wght@500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body antialiased">
+  <div class="min-h-screen flex flex-col bg-light-surface-container-lowest max-w-md mx-auto">
+
+    <!-- Contextual Detail Header -->
+    <header class="sticky top-0 z-10 bg-light-surface-container-lowest border-b border-light-outline-variant px-page-margin py-gutter-md flex items-center justify-between gap-gutter-sm">
+      <button type="button" class="inline-flex items-center gap-gutter-xs text-light-on-surface font-label text-label-lg">
+        <span class="material-symbols-outlined text-[20px]">arrow_back</span>
+        <span data-design-text-token="label-lg">Oggi</span>
+      </button>
+      <div class="flex items-center gap-gutter-sm">
+        <span class="inline-flex items-center gap-1.5 px-gutter-md py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant font-label text-label-md text-light-on-surface">
+          <span class="w-2 h-2 rounded-full bg-light-primary"></span>
+          Lavoro
+        </span>
+        <button type="button" aria-label="Altre azioni" class="inline-flex items-center justify-center w-8 h-8 rounded text-light-on-surface-variant hover:bg-light-surface-container">
+          <span class="material-symbols-outlined text-[20px]">more_horiz</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Detail Content -->
+    <main class="flex-1 px-page-margin py-gutter-lg flex flex-col gap-gutter-xl pb-24">
+
+      <!-- Task Title & Notes -->
+      <section class="flex flex-col gap-gutter-md">
+        <div class="flex items-center gap-gutter-md">
+          <button type="button" aria-label="Completa attività" class="text-light-primary shrink-0">
+            <span class="material-symbols-outlined text-[24px]">radio_button_unchecked</span>
+          </button>
+          <h1 class="font-headline text-headline-lg text-light-on-surface" data-design-text-token="headline-lg">Revisione budget Q4</h1>
+        </div>
+        <p class="font-body text-body-md text-light-on-surface-variant text-pretty pl-9" data-design-text-token="body-md">
+          Verificare scostamenti su infrastruttura cloud e allegare il riepilogo aggiornato prima della call con il team finance.
+        </p>
+      </section>
+
+      <!-- Schedule & Recurrence Card -->
+      <section class="p-gutter-lg rounded-md bg-light-surface-container-low border border-light-outline-variant flex flex-col gap-gutter-md">
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-gutter-md">
+            <span class="material-symbols-outlined text-[20px] text-light-primary">event</span>
+            <div>
+              <p class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Oggi, 14:30</p>
+              <p class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Promemoria 15 minuti prima</p>
+            </div>
+          </div>
+          <span class="material-symbols-outlined text-[18px] text-light-error" style="font-variation-settings: &#39;FILL&#39; 1;">flag</span>
+        </div>
+
+        <div class="pt-gutter-md border-t border-light-outline-variant flex items-center justify-between gap-gutter-sm">
+          <div class="flex items-center gap-gutter-md">
+            <span class="material-symbols-outlined text-[20px] text-light-primary">repeat</span>
+            <div>
+              <p class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Ogni lunedì e giovedì</p>
+              <p class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Prossima occorrenza: Gio 3 Dic</p>
+            </div>
+          </div>
+          <!-- COMPONENT: chip-with-icon -->
+          <button data-component-id="chip-with-icon" data-component-type="chip" data-component-variant="with-icon" type="button" class="px-gutter-md py-gutter-xs rounded-full bg-light-surface-container-lowest border border-light-outline-variant text-light-primary font-label text-label-md">
+            <span data-design-text-token="label-md">Modifica</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Subtasks Checklist -->
+      <section class="flex flex-col gap-gutter-sm">
+        <div class="flex items-center justify-between">
+          <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Sotto-attività (1/2)</h2>
+          <button type="button" class="font-label text-label-md text-light-primary">+ Aggiungi</button>
+        </div>
+        <div class="flex flex-col gap-gutter-xs">
+          <label class="flex items-center gap-gutter-md py-gutter-xs cursor-pointer">
+            <span class="material-symbols-outlined text-[20px] text-light-success" style="font-variation-settings: &#39;FILL&#39; 1;">check_circle</span>
+            <span class="font-body text-body-md text-light-on-surface-variant line-through">Esportare costi server novembre</span>
+          </label>
+          <label class="flex items-center gap-gutter-md py-gutter-xs cursor-pointer">
+            <span class="material-symbols-outlined text-[20px] text-light-outline">radio_button_unchecked</span>
+            <span class="font-body text-body-md text-light-on-surface">Condividere PDF con direzione</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Attachments Section -->
+      <section class="flex flex-col gap-gutter-md">
+        <div class="flex items-center justify-between">
+          <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Allegati (3)</h2>
+          <button type="button" class="inline-flex items-center gap-gutter-xs font-label text-label-lg text-light-primary">
+            <span class="material-symbols-outlined text-[18px]">upload_file</span>
+            Allega file
+          </button>
+        </div>
+
+        <div class="flex flex-col gap-gutter-sm">
+          <!-- COMPONENT: card-outlined -->
+          <article data-component-id="card-outlined" data-component-type="card" data-component-variant="outlined" class="p-gutter-md rounded bg-light-surface-container-lowest border border-light-outline-variant flex items-center gap-gutter-md">
+            <div class="w-10 h-10 rounded bg-light-error-container/25 text-light-error flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[20px]">description</span>
+            </div>
+            <div class="min-w-0 flex-1">
+              <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Report_Q4_Finance.pdf</h3>
+              <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">2.4 MB • PDF</p>
+            </div>
+            <button type="button" aria-label="Rimuovi file" class="text-light-outline">
+              <span class="material-symbols-outlined text-[18px]">delete</span>
+            </button>
+          </article>
+
+          <article data-component-id="card-outlined-2" data-component-type="card" data-component-variant="outlined" class="p-gutter-md rounded bg-light-surface-container-lowest border border-light-outline-variant flex items-center gap-gutter-md">
+            <div class="w-10 h-10 rounded bg-light-success-container/40 text-light-success flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[20px]">table_chart</span>
+            </div>
+            <div class="min-w-0 flex-1">
+              <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Budget_Cloud_2026.xlsx</h3>
+              <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">640 KB • Foglio</p>
+            </div>
+            <button type="button" aria-label="Rimuovi file" class="text-light-outline">
+              <span class="material-symbols-outlined text-[18px]">delete</span>
+            </button>
+          </article>
+
+          <article data-component-id="card-outlined-3" data-component-type="card" data-component-variant="outlined" class="p-gutter-md rounded bg-light-surface-container-lowest border border-light-outline-variant flex items-center gap-gutter-md">
+            <div class="w-10 h-10 rounded bg-light-primary-container text-light-on-primary-container flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[20px]">image</span>
+            </div>
+            <div class="min-w-0 flex-1">
+              <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Grafico_KPI_Dicembre.png</h3>
+              <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">1.1 MB • Immagine</p>
+            </div>
+            <button type="button" aria-label="Rimuovi file" class="text-light-outline">
+              <span class="material-symbols-outlined text-[18px]">delete</span>
+            </button>
+          </article>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- Sticky Bottom Action Bar -->
+    <footer class="sticky bottom-0 z-10 bg-light-surface-container-lowest border-t border-light-outline-variant px-page-margin py-gutter-md flex items-center justify-between gap-gutter-md">
+      <button type="button" class="inline-flex items-center gap-gutter-xs font-label text-label-lg text-light-on-surface-variant">
+        <span class="material-symbols-outlined text-[18px]">attach_file</span>
+        Allega
+      </button>
+      <!-- COMPONENT: button-primary -->
+      <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary font-label text-label-lg">
+        <span class="material-symbols-outlined text-[18px]">check</span>
+        <span data-design-text-token="label-lg">Completa attività</span>
+      </button>
+    </footer>
+
+  </div>
+
+
+</body></html>
